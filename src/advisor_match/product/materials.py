@@ -221,7 +221,8 @@ def _block_chunks(raw: str) -> list[str]:
 def extract_pdf_text(data: bytes, *, max_pages: int = 20) -> tuple[str, list[str]]:
     """抽取 PDF 文本，按文本块合并行，避免把一句话拆成多条台账。
 
-    扫描版 PDF 没有文本层，这里不做 OCR，只如实提示。
+    扫描版 PDF 没有文本层；这里不做 OCR，只按页区分“整页是图片”“空白/字体
+    编码问题”和“部分页没有文字层”，让提示更准确。
     """
     try:
         import fitz
@@ -239,14 +240,39 @@ def extract_pdf_text(data: bytes, *, max_pages: int = 20) -> tuple[str, list[str
 
     page_limit = min(document.page_count, max_pages)
     chunks: list[str] = []
+    empty_pages: list[int] = []
+    image_pages: list[int] = []
     for index in range(page_limit):
-        for block in document[index].get_text("blocks"):
-            chunks.extend(_block_chunks(str(block[4])))
+        page = document[index]
+        page_chunks: list[str] = []
+        for block in page.get_text("blocks"):
+            page_chunks.extend(_block_chunks(str(block[4])))
+        if not page_chunks:
+            # 少数 PDF 的 blocks 为空但 text 仍可读，先兜底一次。
+            fallback = " ".join(page.get_text("text").split())
+            if fallback:
+                page_chunks = [fallback]
+        if not page_chunks:
+            empty_pages.append(index + 1)
+            if page.get_images(full=True):
+                image_pages.append(index + 1)
+        chunks.extend(page_chunks)
 
     if document.page_count > max_pages:
         warnings.append(f"仅解析前 {max_pages} 页")
     if not chunks:
-        warnings.append("未提取到文字，可能是扫描版 PDF（未做 OCR）")
+        if image_pages:
+            warnings.append(
+                "未提取到文字：页面由图片组成，通常是扫描件或截图（未做 OCR）"
+            )
+        else:
+            warnings.append(
+                "未提取到文字：可能是扫描版、空白页或字体编码问题（未做 OCR）"
+            )
+    elif empty_pages:
+        numbers = "、".join(str(number) for number in empty_pages[:5])
+        suffix = " 等" if len(empty_pages) > 5 else ""
+        warnings.append(f"第 {numbers}{suffix} 页没有文字层，内容可能不完整（未做 OCR）")
     document.close()
     return "\n".join(chunks), warnings
 

@@ -220,6 +220,39 @@ def test_blank_pdf_warns_about_scan() -> None:
     assert any("扫描版" in warning for warning in warnings)
 
 
+def test_image_only_pdf_warns_about_scan_images() -> None:
+    fitz = pytest.importorskip("fitz")
+    source = fitz.open()
+    page = source.new_page()
+    page.insert_text((72, 72), "Scanned resume text")
+    pixmap = page.get_pixmap(dpi=100)
+    source.close()
+
+    scanned = fitz.open()
+    target = scanned.new_page()
+    target.insert_image(target.rect, pixmap=pixmap)
+    data = scanned.tobytes()
+    scanned.close()
+
+    text, warnings = extract_pdf_text(data)
+    assert text == ""
+    assert any("图片" in warning or "扫描" in warning for warning in warnings)
+
+
+def test_partial_text_pdf_reports_empty_pages() -> None:
+    fitz = pytest.importorskip("fitz")
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((72, 72), "Real resume text")
+    document.new_page()  # 第二页只有空白，没有文字层
+    data = document.tobytes()
+    document.close()
+
+    text, warnings = extract_pdf_text(data)
+    assert "Real resume text" in text
+    assert any("第 2 页" in warning for warning in warnings)
+
+
 def test_decode_prefers_utf8_then_gb18030() -> None:
     assert decode_material("中文材料".encode()) == "中文材料"
     assert decode_material("中文材料".encode("gb18030")) == "中文材料"
