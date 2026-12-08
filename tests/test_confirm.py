@@ -5,11 +5,38 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from advisor_match.email.confirm import (
     ConfirmationRecord,
     load_confirmations,
+    mark_confirmed,
     save_confirmation,
 )
+from advisor_match.schemas import AdvisorContact, EmailDraft, EmailParagraph, EmailSentence
+
+
+def make_draft() -> EmailDraft:
+    return EmailDraft(
+        recipient=AdvisorContact(display_name="李老师", email="li@example.edu.cn"),
+        subject="推免自荐",
+        paragraphs=[
+            EmailParagraph(
+                role="greeting",
+                sentences=[EmailSentence(text="李老师您好！", kind="greeting")],
+            )
+        ],
+    )
+
+
+def test_mark_confirmed_requires_all_sentences() -> None:
+    draft = make_draft()
+    with pytest.raises(ValueError, match="未确认"):
+        mark_confirmed(draft, all_sentences_confirmed=False)
+    assert draft.status == "draft"
+
+    mark_confirmed(draft, all_sentences_confirmed=True)
+    assert draft.status == "student_confirmed"
 
 
 def test_save_and_load_confirmation(tmp_path: Path) -> None:

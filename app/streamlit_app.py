@@ -24,6 +24,7 @@ from advisor_match.email.confirm import (
 )
 from advisor_match.email.draft import render_plain_text
 from advisor_match.email.validator import audit_refs, sentence_origin, validate_draft
+from advisor_match.guards.recipient import check_recipient
 from advisor_match.ingest.advisors import load_advisors
 from advisor_match.llm.client import get_client
 from advisor_match.pipeline import EmailResult, RecipientMismatch, run_email, run_matching
@@ -621,14 +622,16 @@ if section == "③ 邮件草稿":
             if suggested:
                 st.caption("署名已根据简历自动填写，可直接修改。")
             points_text = st.text_area(
-                "你自己的想法（每行一句，只保留能对上台账的句子）",
+                "你自己的想法（必填，每行一句；只保留能对上台账的句子）",
                 height=90,
                 key="points",
             )
             generate = st.button("生成草稿", key="generate_draft")
 
             if generate:
-                if not advisor.email:
+                if not points_text.strip():
+                    st.error("请先在「你自己的想法」里写至少一句主张，系统只基于你的材料修改表达。")
+                elif not advisor.email:
                     st.error("该导师邮箱未收录，无法确定收件人。")
                 else:
                     try:
@@ -747,6 +750,11 @@ if section == "③ 邮件草稿":
                                 st.caption("非事实陈述（不绑定台账）")
                         with col_ops:
                             st.checkbox(
+                                "已核对",
+                                key=f"ack-{sid}",
+                                help="确认这句与材料和你的本意一致；逐句勾选后才能完成确认。",
+                            )
+                            st.checkbox(
                                 "删除",
                                 key=f"del-{sid}",
                                 help="勾选后点「完成确认」时移除这句。",
@@ -755,6 +763,7 @@ if section == "③ 邮件草稿":
                 if st.button("完成确认并生成文本", key="confirm_draft"):
                     new_paragraphs = []
                     edited = 0
+                    all_acknowledged = True
                     for paragraph in draft.paragraphs:
                         kept = []
                         for index, sentence in enumerate(paragraph.sentences):
@@ -764,29 +773,53 @@ if section == "③ 邮件草稿":
                                 continue
                             if text != sentence.text:
                                 edited += 1
+                            if not st.session_state.get(f"ack-{sid}", False):
+                                all_acknowledged = False
                             kept.append(sentence.model_copy(update={"text": text}))
                         if kept:
                             new_paragraphs.append(paragraph.model_copy(update={"sentences": kept}))
 
                     if not new_paragraphs:
                         st.error("至少要保留一句。")
+                    elif not all_acknowledged:
+                        st.error("请先逐句勾选「已核对」，确认每句都与材料和你的本意一致。")
                     else:
                         updated = draft.model_copy(update={"paragraphs": new_paragraphs})
                         updated, report = validate_draft(updated, ledger)
-                        mark_confirmed(updated, all_sentences_confirmed=True)
-                        record = build_record(
+                        if report.dropped:
+                            entry["result"] = EmailResult(draft=updated, report=report)
+                            st.session_state["draft_error"] = (
+                                f"有 {len(report.dropped)} 句因缺少可核验依据被删除，"
+                                "请检查后再确认。"
+                            )
+                            st.rerun()
+
+                        issues = check_recipient(
                             updated,
                             entry["contact"],
-                            refs_used=audit_refs(updated, ledger),
-                            edited=entry["edited_total"] + edited,
+                            expected_name=advisor.name,
+                            expected_email=advisor.email,
                         )
-                        save_confirmation(record, CONFIRMATION_LOG)
-                        entry["result"] = EmailResult(draft=updated, report=report)
-                        entry["edited_total"] += edited
-                        entry["revision"] += 1
-                        entry["confirmation"] = record
-                        entry["just_confirmed"] = True
-                        st.rerun()
+                        if issues:
+                            st.error(
+                                "收件人核对未通过："
+                                + "；".join(issue.message for issue in issues)
+                            )
+                        else:
+                            mark_confirmed(updated, all_sentences_confirmed=all_acknowledged)
+                            record = build_record(
+                                updated,
+                                entry["contact"],
+                                refs_used=audit_refs(updated, ledger),
+                                edited=entry["edited_total"] + edited,
+                            )
+                            save_confirmation(record, CONFIRMATION_LOG)
+                            entry["result"] = EmailResult(draft=updated, report=report)
+                            entry["edited_total"] += edited
+                            entry["revision"] += 1
+                            entry["confirmation"] = record
+                            entry["just_confirmed"] = True
+                            st.rerun()
 
                 saved = entry.get("confirmation")
                 if saved is not None:

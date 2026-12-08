@@ -146,6 +146,8 @@ def run_email(
     顺序固定：先生成，再删无据句，最后核对收件人。收件人不一致时抛异常，
     因为"点一下复制"之后就没有第二次拦截机会了。
     """
+    if not student_points or not any(point.strip() for point in student_points):
+        raise ValueError("草稿必须包含学生自写主张；请先写下至少一句你自己的话")
     draft = build_draft(
         match,
         contact,
@@ -155,7 +157,12 @@ def run_email(
         llm=llm,
     )
     draft, report = validate_draft(draft, ledger)
-    issues = check_recipient(draft, contact)
+    issues = check_recipient(
+        draft,
+        contact,
+        expected_name=match.advisor.name,
+        expected_email=match.advisor.email,
+    )
     if issues:
         raise RecipientMismatch(issues)
     return EmailResult(draft=draft, report=report)

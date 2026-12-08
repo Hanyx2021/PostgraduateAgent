@@ -84,6 +84,110 @@ def test_audit_refs_deduplicates() -> None:
     assert audit_refs(draft, LEDGER) == ["L-0001"]
 
 
+def sentence_draft(text: str, refs: list[str], *, kind: str = "fact") -> EmailDraft:
+    contact = AdvisorContact(display_name="李老师", email="li@example.edu.cn")
+    return EmailDraft(
+        recipient=contact,
+        subject="推免自荐",
+        paragraphs=[
+            EmailParagraph(
+                role="fit",
+                sentences=[EmailSentence(text=text, kind=kind, ledger_refs=refs)],  # type: ignore[arg-type]
+            )
+        ],
+    )
+
+
+def paper_ledger(status: str, statement: str) -> dict[str, LedgerRecord]:
+    return {
+        "L-0002": LedgerRecord(
+            id="L-0002",
+            kind="paper",
+            statement=statement,
+            status=status,  # type: ignore[arg-type]
+            evidence=[SourceRef(doc_id="resume", locator="p.2", quote=statement)],
+        )
+    }
+
+
+def test_fact_with_unrelated_ref_is_dropped() -> None:
+    ledger = paper_ledger("published", "以二作身份发表 ACL Findings 2025 论文")
+    draft, report = validate_draft(
+        sentence_draft("我在 Nature 发表三篇一作论文。", ["L-0002"]), ledger
+    )
+
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "Nature" not in text
+    assert report.dropped
+
+
+def test_status_upgrade_is_dropped() -> None:
+    ledger = paper_ledger("in_submission", "ACL Findings 2025 论文在投")
+    draft, report = validate_draft(
+        sentence_draft("我已在 ACL Findings 发表论文。", ["L-0002"]), ledger
+    )
+
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "已...发表" not in text
+    assert "发表" not in text
+    assert report.dropped
+
+
+def test_matching_status_is_kept() -> None:
+    ledger = paper_ledger("in_submission", "ACL Findings 2025 论文在投")
+    draft, report = validate_draft(
+        sentence_draft("我的 ACL Findings 论文在投。", ["L-0002"]), ledger
+    )
+
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "在投" in text
+    assert report.dropped == []
+
+
+def test_intent_labeled_fact_is_dropped() -> None:
+    _, report = validate_draft(
+        sentence_draft("我在 Nature 发表三篇论文。", [], kind="intent"),
+        LEDGER,
+    )
+    assert report.dropped
+
+
+def test_fabricated_fact_hidden_in_greeting_is_dropped() -> None:
+    _, report = validate_draft(
+        sentence_draft("感谢您，我已获得图灵奖。", [], kind="greeting"),
+        LEDGER,
+    )
+    assert report.dropped
+
+
+def test_intent_wish_is_not_treated_as_fact() -> None:
+    draft, report = validate_draft(
+        sentence_draft("希望有机会被录取。", [], kind="intent"), LEDGER
+    )
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "希望有机会被录取" in text
+    assert report.dropped == []
+
+
+def test_intent_without_fact_marker_is_kept() -> None:
+    draft, report = validate_draft(
+        sentence_draft("期待您的回复。", [], kind="intent"), LEDGER
+    )
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "期待您的回复" in text
+    assert report.dropped == []
+
+
+def test_placeholder_is_not_a_fact_sentence() -> None:
+    draft, report = validate_draft(
+        sentence_draft("我在 Nature 上发表三篇论文。", []), LEDGER
+    )
+    sentence = draft.paragraphs[0].sentences[0]
+    assert sentence.kind == "intent"
+    assert "请依据台账自行补写" in sentence.text
+    assert report.dropped
+
+
 def test_empty_paragraph_is_replaced_with_prompt() -> None:
     contact = AdvisorContact(display_name="李老师", email="li@example.edu.cn")
     draft = EmailDraft(

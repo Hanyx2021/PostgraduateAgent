@@ -89,6 +89,19 @@ def run_matching_flow(
     return goto(app, "② 导师匹配")
 
 
+def acknowledge_all(app: AppTest) -> None:
+    """逐句勾选「已核对」，满足确认门禁。"""
+    for checkbox in list(app.checkbox):
+        if checkbox.key and checkbox.key.startswith("ack-"):
+            checkbox.check()
+    app.run()
+
+
+def set_student_points(app: AppTest) -> None:
+    """填写学生自写主张，满足“学生先自写”门禁。"""
+    app.text_area(key="points").set_value("我完成过多模态检索增强生成的课程项目")
+
+
 def test_app_renders_without_exception(advisors_file: Path) -> None:
     app = AppTest.from_file(str(APP), default_timeout=30).run()
     assert not app.exception
@@ -115,6 +128,7 @@ def test_generating_draft_shows_evidence_and_confirmation(advisors_file: Path) -
     goto(app, "③ 邮件草稿")
     app.selectbox(key="advisor_select").set_value("李老师").run()
     app.text_input(key="signature").set_value("张三　计算机系 2023 级")
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
 
     assert not app.exception
@@ -122,6 +136,7 @@ def test_generating_draft_shows_evidence_and_confirmation(advisors_file: Path) -
     assert any("校验：保留" in caption for caption in captions)
     assert any(caption.startswith("依据：") for caption in captions)
 
+    acknowledge_all(app)
     app.button(key="confirm_draft").click().run()
 
     assert not app.exception
@@ -130,23 +145,80 @@ def test_generating_draft_shows_evidence_and_confirmation(advisors_file: Path) -
     assert log.exists() and log.read_text(encoding="utf-8").strip()
 
 
+def test_confirmation_requires_each_sentence_acknowledged(advisors_file: Path) -> None:
+    app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
+    goto(app, "③ 邮件草稿")
+    set_student_points(app)
+    app.button(key="generate_draft").click().run()
+
+    app.button(key="confirm_draft").click().run()
+
+    assert not app.exception
+    assert any("逐句勾选" in error.value for error in app.error)
+    log = Path(os.environ["AM_CONFIRMATIONS_PATH"])
+    assert not log.exists() or not log.read_text(encoding="utf-8").strip()
+
+
+def test_confirmation_rechecks_recipient_after_edit(advisors_file: Path) -> None:
+    app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
+    goto(app, "③ 邮件草稿")
+    set_student_points(app)
+    app.button(key="generate_draft").click().run()
+
+    editors = [item for item in app.text_area if item.key and item.key.startswith("edit-")]
+    editors[0].set_value("尊敬的王老师：您好！")
+    app.run()
+    acknowledge_all(app)
+    app.button(key="confirm_draft").click().run()
+
+    assert not app.exception
+    assert any("收件人核对未通过" in error.value for error in app.error)
+    log = Path(os.environ["AM_CONFIRMATIONS_PATH"])
+    assert not log.exists() or not log.read_text(encoding="utf-8").strip()
+
+
+def test_confirmation_blocks_unsupported_fact_after_edit(advisors_file: Path) -> None:
+    app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
+    goto(app, "③ 邮件草稿")
+    set_student_points(app)
+    app.button(key="generate_draft").click().run()
+
+    fit = next(
+        item
+        for item in app.text_area
+        if item.key and item.key.startswith("edit-") and "-fit-" in item.key
+    )
+    fit.set_value("我在 Nature 发表三篇一作论文。")
+    app.run()
+    acknowledge_all(app)
+    app.button(key="confirm_draft").click().run()
+
+    assert not app.exception
+    assert any("缺少可核验依据" in error.value for error in app.error)
+    log = Path(os.environ["AM_CONFIRMATIONS_PATH"])
+    assert not log.exists() or not log.read_text(encoding="utf-8").strip()
+
+
 def test_sentence_editing_and_deletion(advisors_file: Path) -> None:
     app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
     goto(app, "③ 邮件草稿")
     app.selectbox(key="advisor_select").set_value("李老师").run()
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
 
     editors = [item for item in app.text_area if item.key and item.key.startswith("edit-")]
     assert len(editors) >= 4
-    editors[0].set_value("我改写后的第一句。")
+    # 保留称呼，避免被“编辑后收件人复核”正确拦截。
+    editors[0].set_value("尊敬的李老师：您好！我改写后的第一句。")
     deleters = [item for item in app.checkbox if item.key and item.key.startswith("del-")]
     deleters[1].check()
     app.run()
+    acknowledge_all(app)
     app.button(key="confirm_draft").click().run()
 
     assert not app.exception
     values = [item.value for item in app.text_area if item.key and item.key.startswith("edit-")]
-    assert "我改写后的第一句。" in values
+    assert "尊敬的李老师：您好！我改写后的第一句。" in values
     assert len(values) == len(editors) - 1
 
     assert any("已留痕" in message.value for message in app.toast)
@@ -163,6 +235,7 @@ def test_switching_advisors_keeps_each_draft(advisors_file: Path) -> None:
     )
     goto(app, "③ 邮件草稿")
     app.selectbox(key="advisor_select").set_value("李老师").run()
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
     assert any("推免自荐｜李老师" in item.value for item in app.markdown)
 
@@ -171,6 +244,7 @@ def test_switching_advisors_keeps_each_draft(advisors_file: Path) -> None:
     app.selectbox(key="advisor_select").set_value("王老师").run()
     editors = [item for item in app.text_area if item.key and item.key.startswith("edit-")]
     assert editors == []
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
     assert any("推免自荐｜王老师" in item.value for item in app.markdown)
 
@@ -184,6 +258,7 @@ def test_switching_advisors_keeps_each_draft(advisors_file: Path) -> None:
 def test_regenerating_draft_resets_widget_state(advisors_file: Path) -> None:
     app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
     goto(app, "③ 邮件草稿")
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
 
     editors = [item for item in app.text_area if item.key and item.key.startswith("edit-")]
@@ -191,6 +266,7 @@ def test_regenerating_draft_resets_widget_state(advisors_file: Path) -> None:
     app.run()
 
     # 重新生成同一导师的草稿：旧的编辑不能带过来
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
     values = [item.value for item in app.text_area if item.key and item.key.startswith("edit-")]
     assert "我改过的句子。" not in values
@@ -200,6 +276,7 @@ def test_clear_draft_removes_only_that_advisor(advisors_file: Path) -> None:
     app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
     goto(app, "③ 邮件草稿")
     app.selectbox(key="advisor_select").set_value("李老师").run()
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
     assert [item for item in app.text_area if item.key and item.key.startswith("edit-")]
 
@@ -208,10 +285,22 @@ def test_clear_draft_removes_only_that_advisor(advisors_file: Path) -> None:
     assert not any("已保存草稿" in caption.value for caption in app.caption)
 
 
+def test_generation_requires_student_points(advisors_file: Path) -> None:
+    app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
+    goto(app, "③ 邮件草稿")
+    app.selectbox(key="advisor_select").set_value("李老师").run()
+
+    app.button(key="generate_draft").click().run()
+
+    assert not app.exception
+    assert any("你自己的想法" in error.value for error in app.error)
+
+
 def test_missing_email_blocks_draft(advisors_file: Path) -> None:
     app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
     goto(app, "③ 邮件草稿")
     app.selectbox(key="advisor_select").set_value("赵老师").run()
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
     assert any("邮箱未收录" in error.value for error in app.error)
 
@@ -220,6 +309,7 @@ def test_invalid_advisor_email_blocks_draft(advisors_file: Path) -> None:
     app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
     goto(app, "③ 邮件草稿")
     app.selectbox(key="advisor_select").set_value("钱老师").run()
+    set_student_points(app)
     app.button(key="generate_draft").click().run()
 
     assert not app.exception
