@@ -57,5 +57,14 @@ def test_redacts_unlabeled_school_id_and_email() -> None:
     assert len(hits) >= 3
 
 
+def test_redacts_credit_average_label() -> None:
+    cleaned, hits = redact_sensitive_text("学分绩：3.85\n完成信息检索方向的课程项目")
+
+    assert "学分绩" not in cleaned
+    assert "3.85" not in cleaned
+    assert "完成信息检索方向的课程项目" in cleaned
+    assert hits
+
+
 def test_normal_project_text_is_not_redacted() -> None:
     assert find_sensitive_text("完成信息检索与多模态学习的课程项目") == []

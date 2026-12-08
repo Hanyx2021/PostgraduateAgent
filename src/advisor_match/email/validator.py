@@ -34,7 +34,7 @@ GREETING_PATTERNS: tuple[re.Pattern[str], ...] = (
 FACT_MARKERS = re.compile(
     r"(已|曾|共)\s*(发表|投稿|接收|录用)|发表过|发表了|"
     r"\d+\s*篇|Nature|Science|SCI|EI|CCF|一作|二作|第一作者|第二作者|"
-    r"GPA|绩点|排名|获奖|获得[^\n]{0,12}(奖|荣誉|称号)|专利|"
+    r"GPA|绩点|学分绩|排名|获奖|获得[^\n]{0,12}(奖|荣誉|称号)|专利|"
     r"已[^\n]{0,6}(录取|保研|毕业|学位)|获得[^\n]{0,4}录取",
     re.I,
 )

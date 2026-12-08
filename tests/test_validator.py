@@ -152,6 +152,14 @@ def test_intent_labeled_fact_is_dropped() -> None:
     assert report.dropped
 
 
+def test_intent_labeled_credit_average_is_dropped() -> None:
+    _, report = validate_draft(
+        sentence_draft("我的学分绩是 3.9。", [], kind="intent"),
+        LEDGER,
+    )
+    assert report.dropped
+
+
 def test_fabricated_fact_hidden_in_greeting_is_dropped() -> None:
     _, report = validate_draft(
         sentence_draft("感谢您，我已获得图灵奖。", [], kind="greeting"),
