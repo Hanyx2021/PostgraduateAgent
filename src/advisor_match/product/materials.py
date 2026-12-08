@@ -17,7 +17,9 @@ MAX_CHARS = 300
 _BULLET = re.compile(r"^\s*(?:[-*•]|\d+[.、)]|\(\d+\))\s*")
 _HEADING = re.compile(r"^\s*#+\s*")
 _CN_SECTION = re.compile(r"^[一二三四五六七八九十]+[、.]\s*")
-_CONTACT = re.compile(r"1[3-9]\d{9}|[\w.+-]+@[\w.-]+|\d{17}[\dXx]")
+_CONTACT = re.compile(
+    r"\d{17}[\dXx]|1[3-9]\d{9}|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}"
+)
 
 #: 带标签的联系方式，中英文都常见：``Phone: ...``、``邮箱：...``。
 #: 从标签删到行尾，避免把号码、邮箱或后面的文字留在台账里。

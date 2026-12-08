@@ -66,5 +66,10 @@ def test_redacts_credit_average_label() -> None:
     assert hits
 
 
+def test_does_not_mask_university_student_phrase() -> None:
+    cleaned, _ = redact_sensitive_text("全国大学生计算机设计大赛 二等奖")
+    assert "全国大学生计算机设计大赛" in cleaned
+
+
 def test_normal_project_text_is_not_redacted() -> None:
     assert find_sensitive_text("完成信息检索与多模态学习的课程项目") == []

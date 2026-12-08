@@ -83,7 +83,7 @@ _SENSITIVE_LABEL = re.compile(
     r"\s*[:：]\s*[^\n]*",
     re.I,
 )
-_SCHOOL = re.compile(r"[一-龥]{2,12}(?:大学|学院|中学|高中)")
+_SCHOOL = re.compile(r"[一-龥]{2,12}(?:大学|学院|中学|高中)(?!生|部)")
 _EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
 _ID_NUMBER = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
 _PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")

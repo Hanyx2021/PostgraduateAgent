@@ -130,6 +130,22 @@ def test_removes_contact_information() -> None:
     assert "技能：Python" in statements
 
 
+def test_metric_at_sign_is_not_treated_as_email() -> None:
+    text = "在评测集上 Recall@10 提升约 18%，nDCG@10 为 0.42。"
+    cleaned, warnings = redact_material(text)
+
+    assert "Recall@10" in cleaned
+    assert "nDCG@10" in cleaned
+    assert warnings == []
+
+
+def test_eighteen_digit_id_is_not_partially_treated_as_phone() -> None:
+    cleaned, _ = redact_material("身份证 110101200305011234")
+
+    assert "110101200305011234" not in cleaned
+    assert "1101012" not in cleaned
+
+
 def test_skips_overlong_lines() -> None:
     text = "短句\n" + "长" * 301
     statements, warnings = statements_from_text(text)
