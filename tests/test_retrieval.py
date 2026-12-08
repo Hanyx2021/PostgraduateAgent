@@ -95,6 +95,21 @@ def test_query_contains_targets_and_project_but_not_identity() -> None:
     assert "多模态检索增强生成" in query
 
 
+def test_query_includes_manual_other_record() -> None:
+    profile = StudentProfile(
+        ledger=[
+            LedgerRecord(
+                id="L-0001",
+                kind="other",
+                statement="完成信息检索方向的课程项目",
+                evidence=[SourceRef(doc_id="resume", locator="p.1", quote="信息检索课程项目")],
+            )
+        ]
+    )
+
+    assert "信息检索" in build_query(profile)
+
+
 def test_index_roundtrip(tmp_path) -> None:
     index = AdvisorIndex.build([make_advisor("甲", ["信息检索"])])
     path = tmp_path / "index.pkl"

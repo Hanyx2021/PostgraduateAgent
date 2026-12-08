@@ -388,6 +388,8 @@ def test_target_direction_is_optional(advisors_file: Path) -> None:
     app.button(key="run_matching").click().run()
     assert not app.exception
     assert not any("目标方向" in error.value for error in app.error)
+    result = app.session_state["result"]
+    assert result.core or result.adjacent or result.needs_support
 
 
 def test_no_match_shows_warning(advisors_file: Path) -> None:

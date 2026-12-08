@@ -18,13 +18,15 @@ from advisor_match.schemas import Advisor, StudentProfile
 
 
 def build_query(profile: StudentProfile) -> str:
-    """查询词由目标方向 + 兴趣 + 台账中的论文/项目主题拼接。
+    """查询词由目标方向 + 兴趣 + 可作为研究证据的台账陈述拼接。
 
-    不使用台账里的机构、获奖等级等与研究方向无关的字段。
+    手动输入和按行降级产生的记录通常是 ``kind="other"``，也必须参与召回，
+    否则“目标方向留空、只靠材料陈述”的产品承诺不成立。
+    教育/获奖记录不作为研究方向证据。
     """
     parts: list[str] = list(profile.target_directions) + list(profile.interests)
     for record in profile.ledger:
-        if record.kind in {"paper", "course_project"}:
+        if record.kind in {"paper", "course_project", "internship", "skill", "other"}:
             parts.append(record.statement)
     return " ".join(part for part in parts if part)
 
