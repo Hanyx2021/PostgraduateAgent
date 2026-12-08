@@ -1,0 +1,57 @@
+# 合成演示材料：姓名、电话、邮箱、学校、地址均为虚构，仅用于测试脱敏与台账解析
+
+姓名：林晓
+性别：女
+出生年月：2003.05
+籍贯：浙江杭州
+政治面貌：共青团员
+
+身份证号：110101200305011234
+手机：13800138000
+邮箱：linxiao@example.com
+微信：linxiao_demo
+地址：北京市海淀区示例路 1 号
+
+教育背景
+本科　计算机科学与技术　示例大学　2022.09–2026.06
+GPA：3.87/4.0
+学分绩：92.4/100
+成绩排名：5/180
+
+主修课程
+信息检索、机器学习、数据库系统、自然语言处理、操作系统、计算机视觉
+
+项目经历
+- 多模态检索增强生成（RAG）课程项目：使用 BM25 + BGE 向量召回，搭建文档切分、混合召回与重排流水线；在课程评测集上 Recall@10 提升约 18%。
+- 面向长文档的问答系统：实现段落级索引与引用回查，支持对回答中的每条事实定位到原文段落。
+- 数据库课程设计：设计并实现一个支持事务与索引的简易关系型数据库，完成 B+ 树索引和查询优化实验。
+
+科研经历
+- 示例大学信息检索实验室研究助理（2024.09–2025.06）：负责稠密检索与重排实验，复现 DPR 与 ColBERT 的检索流程，整理实验记录与失败案例分析。
+- 参与组内多模态检索项目，负责数据清洗、负样本构造和离线评估脚本；使用 PyTorch 与 FAISS 完成实验。
+
+论文发表
+- 第二作者，ACL Findings 2025：“Efficient Multimodal Retrieval for Long Documents”，已接收。
+- 第一作者，EMNLP 2025 投稿：“Query Rewriting with Retrieval Feedback”，在投。
+
+实习经历
+- 某科技公司算法实习生（2025.07–2025.09）：参与搜索排序特征工程，使用 SQL 与 Python 分析日志，完成召回质量周报。
+- 为团队搭建离线评估脚本，统计不同召回策略的 Recall@10 与 nDCG@10。
+
+获奖情况
+- 全国大学生计算机设计大赛 二等奖（2024）
+- 校级一等奖学金（2023、2024）
+- ACM-ICPC 区域赛 银奖（2023）
+
+专业技能
+- 编程：Python、C++、SQL、JavaScript
+- 框架：PyTorch、Transformers、FAISS、Docker、Git
+- 语言：英语 CET-6 590；可阅读英文论文并撰写实验报告
+
+自我评价
+本科就读于示例大学。对信息检索、多模态学习和大模型应用感兴趣，习惯用实验和误差分析推进问题；希望在研究生阶段继续做检索增强生成与可解释检索方向。
+
+# English Summary
+Research interests: information retrieval, multimodal learning, retrieval-augmented generation.
+Research Assistant, Example Lab, 2024.09–2025.06. Built dense retrieval and reranking pipelines with PyTorch and FAISS.
+Second author, ACL Findings 2025. First author, EMNLP 2025 submission (under review).

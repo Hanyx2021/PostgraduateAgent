@@ -16,6 +16,8 @@ venv/
 # 学生材料与抓取结果：一律不入库（隐私）
 data/raw/*
 !data/raw/.gitkeep
+# 合成演示材料：信息均为虚构，仅用于界面与脱敏测试
+!data/raw/demo_resume_full.txt
 data/processed/*
 !data/processed/.gitkeep
 data/index/*
