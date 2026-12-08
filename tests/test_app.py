@@ -78,11 +78,17 @@ def goto(app: AppTest, label: str) -> AppTest:
     return app
 
 
+def accept_privacy_notice(app: AppTest) -> None:
+    """勾选上传前的隐私确认门禁。"""
+    app.checkbox(key="privacy_ack").check()
+
+
 def run_matching_flow(
     app: AppTest, target: str = "信息检索", statement: str = "完成信息检索方向的课程项目"
 ) -> AppTest:
     # 测试里关掉向量模型，避免加载 95MB 模型
     app.run()
+    accept_privacy_notice(app)
     app.text_input(key="targets").set_value(target)
     app.text_area(key="statements").set_value(statement)
     app.button(key="run_matching").click().run()
@@ -319,6 +325,7 @@ def test_invalid_advisor_email_blocks_draft(advisors_file: Path) -> None:
 def test_overlong_manual_statement_is_rejected(advisors_file: Path) -> None:
     app = AppTest.from_file(str(APP), default_timeout=30).run()
     app.run()
+    accept_privacy_notice(app)
     app.text_area(key="statements").set_value("长" * 301)
     app.button(key="run_matching").click().run()
 
@@ -326,9 +333,49 @@ def test_overlong_manual_statement_is_rejected(advisors_file: Path) -> None:
     assert any("超过 300 字" in error.value for error in app.error)
 
 
+def test_privacy_notice_blocks_matching_without_ack(advisors_file: Path) -> None:
+    app = AppTest.from_file(str(APP), default_timeout=30).run()
+    app.run()
+    app.text_area(key="statements").set_value("完成信息检索方向的课程项目")
+
+    app.button(key="run_matching").click().run()
+
+    assert not app.exception
+    assert any("隐私提示" in error.value for error in app.error)
+    assert "result" not in app.session_state
+
+
+def test_uploaded_text_shows_redaction_summary(advisors_file: Path) -> None:
+    content = (
+        "姓名：张三\n"
+        "性别：女\n"
+        "学校：示例大学\n"
+        "电话：13800138000\n"
+        "完成信息检索方向的课程项目"
+    ).encode("utf-8")
+    app = upload(AppTest.from_file(str(APP), default_timeout=30).run(), "resume.txt", content)
+
+    assert not app.exception
+    captions = [caption.value for caption in app.caption]
+    assert any("脱敏检查" in caption for caption in captions)
+
+    preview = app.session_state["privacy_preview"]
+    assert "张三" not in preview
+    assert "13800138000" not in preview
+    assert "示例大学" not in preview
+    assert "完成信息检索方向的课程项目" in preview
+
+    statements = app.text_area(key="statements").value
+    assert "张三" not in statements
+    assert "13800138000" not in statements
+    assert "示例大学" not in statements
+    assert "完成信息检索方向的课程项目" in statements
+
+
 def test_missing_resume_and_statements_shows_error(advisors_file: Path) -> None:
     app = AppTest.from_file(str(APP), default_timeout=30).run()
     app.run()
+    accept_privacy_notice(app)
     app.button(key="run_matching").click().run()
     assert any("请先上传简历" in error.value for error in app.error)
 
@@ -336,6 +383,7 @@ def test_missing_resume_and_statements_shows_error(advisors_file: Path) -> None:
 def test_target_direction_is_optional(advisors_file: Path) -> None:
     app = AppTest.from_file(str(APP), default_timeout=30).run()
     app.run()
+    accept_privacy_notice(app)
     app.text_area(key="statements").set_value("完成信息检索方向的课程项目")
     app.button(key="run_matching").click().run()
     assert not app.exception
@@ -452,6 +500,7 @@ def test_uploaded_english_pdf_is_parsed(advisors_file: Path, tmp_path: Path) -> 
 def test_pdf_without_text_names_the_file(advisors_file: Path, tmp_path: Path) -> None:
     content = make_pdf(tmp_path / "scan.pdf")
     app = upload(AppTest.from_file(str(APP), default_timeout=30).run(), "scan.pdf", content)
+    accept_privacy_notice(app)
     app.button(key="run_matching").click().run()
 
     assert not app.exception
@@ -475,6 +524,7 @@ def test_parse_failure_is_reported(
 
     assert not app.exception
     assert any("解析失败" in caption.value for caption in app.caption)
+    accept_privacy_notice(app)
     app.button(key="run_matching").click().run()
     assert any("解析失败" in error.value for error in app.error)
 
@@ -484,6 +534,7 @@ def test_missing_data_falls_back_to_demo(tmp_path: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv("AM_DISABLE_VECTOR", "1")
     monkeypatch.setenv("AM_DISABLE_LLM", "1")
     app = AppTest.from_file(str(APP), default_timeout=30).run()
+    accept_privacy_notice(app)
     app.text_input(key="targets").set_value("信息检索")
     app.text_area(key="statements").set_value("完成信息检索方向的课程项目")
     app.button(key="run_matching").click().run()

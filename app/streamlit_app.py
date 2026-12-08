@@ -25,6 +25,7 @@ from advisor_match.email.confirm import (
 from advisor_match.email.draft import render_plain_text
 from advisor_match.email.validator import audit_refs, sentence_origin, validate_draft
 from advisor_match.guards.recipient import check_recipient
+from advisor_match.guards.sensitive import redact_sensitive_text
 from advisor_match.ingest.advisors import load_advisors
 from advisor_match.llm.client import get_client
 from advisor_match.pipeline import EmailResult, RecipientMismatch, run_email, run_matching
@@ -36,6 +37,7 @@ from advisor_match.product.materials import (
     extract_docx_text,
     extract_pdf_text,
     extract_signature,
+    redact_material,
     statements_from_text,
     upload_token,
 )
@@ -60,6 +62,11 @@ st.markdown(
     }
     [data-testid="stToast"] {
         animation: am-toast-fade 4s ease-in forwards;
+    }
+    /* 侧栏隐私提示与控件正文保持一致，避免提示块字号偏大 */
+    [data-testid="stSidebar"] [data-testid="stAlert"] p {
+        font-size: 0.875rem;
+        line-height: 1.55;
     }
     </style>
     """,
@@ -225,6 +232,19 @@ def process_upload(
         else:
             text = decode_material(raw)
 
+        # 展示脱敏结果：用与模型入口相同的顺序（先去姓名/联系方式，再去标签/院校等）。
+        material_clean, material_warnings = redact_material(text)
+        preview_text, sensitive_hits = redact_sensitive_text(material_clean)
+        st.session_state["privacy_preview"] = preview_text[:3000]
+        privacy_parts = [*material_warnings]
+        if sensitive_hits:
+            privacy_parts.append(f"{len(sensitive_hits)} 处带标签/院校信息已移除")
+        st.session_state["privacy_summary"] = (
+            "脱敏检查：" + "；".join(privacy_parts)
+            if privacy_parts
+            else "脱敏检查：未发现可识别的敏感字段；无标签自由文本仍可能漏检。"
+        )
+
         suggested_signature = extract_signature(text)
         st.session_state["suggested_signature"] = suggested_signature
         new_targets: str | None = None
@@ -259,7 +279,8 @@ def process_upload(
                     st.session_state["targets_autofilled"] = suggested
                     st.session_state["targets_note"] = "已根据材料自动填写目标方向，可以直接修改。"
         else:
-            parsed, warnings = statements_from_text(text)
+            # 无模型路径也使用脱敏后的文本，避免姓名/性别/学校等进入本地台账。
+            parsed, warnings = statements_from_text(preview_text)
             summary = f"按行解析：{len(parsed)} 条陈述"
             st.session_state.pop("uploaded_records", None)
             st.session_state.pop("uploaded_snapshot", None)
@@ -272,6 +293,8 @@ def process_upload(
         st.session_state["upload_failed"] = file_key
         st.session_state.pop("uploaded_records", None)
         st.session_state.pop("uploaded_snapshot", None)
+        st.session_state.pop("privacy_summary", None)
+        st.session_state.pop("privacy_preview", None)
     else:
         st.session_state["upload_failed"] = None
         # statements / targets 是控件 key，等下一次运行、控件创建前再写入。
@@ -316,6 +339,16 @@ def process_upload(
 
 with st.sidebar:
     st.subheader("你的材料")
+    st.info(
+        "**提示：** 上传前请尽量减少敏感信息：身份证号、家庭住址、成绩排名等与匹配无关的内容。"
+        "如材料中必须出现姓名、学校、籍贯，建议写成“姓名：……”“学校：……”"
+        "这样的“标签：值”形式，便于系统在调用模型前自动移除。"
+        "无标签的自由文本仍可能漏检，请在匹配前自行检查。"
+    )
+    st.checkbox(
+        "我已阅读并确认材料中不含不必要的敏感信息",
+        key="privacy_ack",
+    )
     # 上传控件不置灰：解析期间要保留它的文件状态，其余控件全部禁用。
     uploaded = st.file_uploader(
         "上传简历（必填，PDF / DOCX / txt / md）",
@@ -361,6 +394,17 @@ with st.sidebar:
         st.caption(st.session_state["upload_summary"])
     for warning in st.session_state.get("upload_warnings", []):
         st.caption(f"· {warning}")
+    if st.session_state.get("privacy_summary"):
+        st.caption(st.session_state["privacy_summary"])
+    if st.session_state.get("privacy_preview"):
+        with st.expander("查看脱敏后文本（模型将看到的内容）"):
+            st.text_area(
+                "脱敏预览",
+                value=st.session_state["privacy_preview"],
+                height=180,
+                disabled=True,
+                label_visibility="collapsed",
+            )
     st.caption("上传后会自动整理台账；启用模型时先脱敏，约 10–30 秒。")
 
     target_text = st.text_input(
@@ -417,7 +461,9 @@ if pending is not None:
     st.rerun()
 
 if start:
-    if uploaded is None and not statements:
+    if not st.session_state.get("privacy_ack"):
+        st.error("请先阅读侧栏隐私提示并勾选确认，再开始匹配。")
+    elif uploaded is None and not statements:
         st.error("请先上传简历 PDF；如果没有文件，也可以手动填写成果陈述。")
     elif not statements:
         name = uploaded.name if uploaded is not None else "上传的文件"
