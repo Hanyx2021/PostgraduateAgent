@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from advisor_match.ranking.rerank import rerank_one, verify_grounding
 from advisor_match.schemas import (
     AdmissionEntry,
@@ -307,6 +309,27 @@ def test_invalid_llm_output_falls_back_to_rule_points() -> None:
     match = rerank_one(profile, make_advisor(["信息检索"]), llm=FakeLLM("这不是 JSON"))
     assert match is not None
     assert match.match_points
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "[]",
+        '{"match_points": null}',
+        '{"match_points": {}}',
+        '{"match_points": [{"student_ledger_refs": null}]}',
+        '{"match_points": [{"student_ledger_refs": ["L-0001"], "advisor_quote": ["x"]}]}',
+        '{"match_points": [{"student_ledger_refs": ["L-0001"], "statement": {"x": 1}}]}',
+    ],
+)
+def test_malformed_llm_shapes_fall_back_to_rule_points(response: str) -> None:
+    """合法 JSON 但形状不对时，应回退规则点，而不是让线程抛异常。"""
+    profile = make_profile(["信息检索"], "做过信息检索课程项目")
+    match = rerank_one(profile, make_advisor(["信息检索"]), llm=FakeLLM(response))
+
+    assert match is not None
+    assert match.match_points
+    assert all("模型给出的判断" not in point.statement for point in match.match_points)
 
 
 def test_verify_grounding_drops_fabricated_quote() -> None:

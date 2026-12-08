@@ -212,22 +212,34 @@ def _llm_points(
             break
         except Exception:  # noqa: BLE001 - 模型不可用时退回规则版
             continue
-    if data is None:
+    if not isinstance(data, dict):
+        return []
+    raw_points = data.get("match_points")
+    if not isinstance(raw_points, list):
         return []
 
     points: list[MatchPoint] = []
-    for item in data.get("match_points", [])[:2]:
+    for item in raw_points[:2]:
         if not isinstance(item, dict):
+            continue
+        raw_refs = item.get("student_ledger_refs")
+        if not isinstance(raw_refs, list):
             continue
         refs = [
             ref
-            for ref in item.get("student_ledger_refs", [])
-            if ref in ledger and ledger[ref].kind in EVIDENCE_KINDS
+            for ref in raw_refs
+            if isinstance(ref, str) and ref in ledger and ledger[ref].kind in EVIDENCE_KINDS
         ][:1]
-        statement = str(item.get("statement", "")).strip()
-        doc_id = str(item.get("source_doc_id", ""))
-        quote = str(item.get("advisor_quote", "")).strip()
+        statement = item.get("statement")
+        doc_id = item.get("source_doc_id")
+        quote = item.get("advisor_quote")
         dimension = item.get("dimension", "direction")
+        if not isinstance(statement, str) or not isinstance(doc_id, str):
+            continue
+        if not isinstance(quote, str) or not isinstance(dimension, str):
+            continue
+        statement = statement.strip()
+        quote = quote.strip()
         if dimension not in {"direction", "method", "experience", "resource"}:
             dimension = "direction"
         if not refs or not statement or doc_id not in sources or not quote:
