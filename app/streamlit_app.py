@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 import streamlit as st
+from pydantic import ValidationError
 
 from advisor_match.config import settings
 from advisor_match.email.confirm import (
@@ -29,6 +30,7 @@ from advisor_match.pipeline import EmailResult, RecipientMismatch, run_email, ru
 from advisor_match.product.export import confirmation_json, match_result_json
 from advisor_match.product.extraction import extract_records
 from advisor_match.product.materials import (
+    MAX_CHARS,
     decode_material,
     extract_docx_text,
     extract_pdf_text,
@@ -169,10 +171,11 @@ def ensure_index() -> tuple[AdvisorIndex, bool, str]:
         st.session_state["advisor_index"] = loaded_index
         st.session_state["vector_on"] = loaded_vector
         st.session_state["database_source"] = source
+    index = st.session_state["advisor_index"]
     return (
-        st.session_state["advisor_index"],
-        st.session_state["vector_on"],
-        st.session_state["database_source"],
+        index,
+        st.session_state.get("vector_on", bool(index.embedding)),
+        st.session_state.get("database_source", "未知数据"),
     )
 
 
@@ -290,14 +293,14 @@ def process_upload(
             st.session_state["ledger"] = build_profile([], [], parsed)[1]
         else:
             st.session_state["ledger"] = {}
+        # 只作废学生材料相关状态；导师索引、向量开关与数据来源属于导师侧，
+        # 上传新简历时不应清掉，否则下一次 ensure_index 会拿到缺失的键。
         for stale in (
             "result",
             "profile",
             "index_size",
             "index_skipped",
-            "vector_on",
             "logs",
-            "data_source",
             "drafts",
             "draft",
             "contact",
@@ -425,6 +428,19 @@ if start:
             "也可以在左侧「成果陈述」里手动补充一条。"
         )
     else:
+        too_long = [
+            (line_number, len(line))
+            for line_number, line in enumerate(statements, start=1)
+            if len(line) > MAX_CHARS
+        ]
+        if too_long:
+            detail = "、".join(
+                f"第 {line_number} 条（{length} 字）"
+                for line_number, length in too_long[:3]
+            )
+            st.error(f"以下陈述超过 {MAX_CHARS} 字，请拆分或精简后重试：{detail}。")
+            st.stop()
+
         stored = st.session_state.get("uploaded_records")
         snapshot = st.session_state.get("uploaded_snapshot")
         if stored and snapshot and statements == snapshot:
@@ -472,7 +488,7 @@ if start:
                 "index_skipped": len(index.skipped),
                 "vector_on": vector_on,
                 "logs": logs,
-                "data_source": database_source,
+                "database_source": database_source,
             }
         )
         st.session_state["drafts"] = {}
@@ -615,13 +631,19 @@ if section == "③ 邮件草稿":
                 if not advisor.email:
                     st.error("该导师邮箱未收录，无法确定收件人。")
                 else:
-                    # 先记住输入并 rerun：下一次运行会把控件全部置灰，再开始调用模型。
-                    st.session_state["pending_generation"] = {
-                        "name": name,
-                        "points": points_text,
-                        "signature": signature,
-                    }
-                    st.rerun()
+                    try:
+                        # 先校验邮箱格式，避免到 pending 分支才抛未捕获的 ValidationError。
+                        AdvisorContact(display_name=advisor.name, email=advisor.email)
+                    except ValidationError:
+                        st.error("该导师邮箱格式不正确，无法确定收件人。")
+                    else:
+                        # 先记住输入并 rerun：下一次运行会把控件全部置灰，再开始调用模型。
+                        st.session_state["pending_generation"] = {
+                            "name": name,
+                            "points": points_text,
+                            "signature": signature,
+                        }
+                        st.rerun()
 
             if st.session_state.get("draft_error"):
                 st.error(st.session_state.pop("draft_error"))
@@ -631,7 +653,13 @@ if section == "③ 邮件草稿":
                 name = pending["name"]
                 match = selected[names.index(name)]
                 advisor = match.advisor
-                contact = AdvisorContact(display_name=advisor.name, email=advisor.email)
+                try:
+                    contact = AdvisorContact(display_name=advisor.name, email=advisor.email)
+                except ValidationError:
+                    st.session_state["draft_error"] = "导师邮箱格式不正确，无法确定收件人。"
+                    st.session_state.pop("pending_generation", None)
+                    st.rerun()
+
                 message = (
                     "模型正在生成草稿，约 10–20 秒，请勿关闭页面…"
                     if USE_LLM

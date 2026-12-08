@@ -55,6 +55,12 @@ def advisors_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             research_tags=["信息检索"],
             sources=[SourceRef(doc_id="p-zhao", locator="研究领域", quote="信息检索")],
         ),
+        Advisor(
+            name="钱老师",
+            email="not-an-email",
+            research_tags=["信息检索"],
+            sources=[SourceRef(doc_id="p-qian", locator="研究领域", quote="信息检索")],
+        ),
     ]
     path = tmp_path / "advisors.jsonl"
     path.write_text(
@@ -210,6 +216,26 @@ def test_missing_email_blocks_draft(advisors_file: Path) -> None:
     assert any("邮箱未收录" in error.value for error in app.error)
 
 
+def test_invalid_advisor_email_blocks_draft(advisors_file: Path) -> None:
+    app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
+    goto(app, "③ 邮件草稿")
+    app.selectbox(key="advisor_select").set_value("钱老师").run()
+    app.button(key="generate_draft").click().run()
+
+    assert not app.exception
+    assert any("邮箱格式" in error.value for error in app.error)
+
+
+def test_overlong_manual_statement_is_rejected(advisors_file: Path) -> None:
+    app = AppTest.from_file(str(APP), default_timeout=30).run()
+    app.run()
+    app.text_area(key="statements").set_value("长" * 301)
+    app.button(key="run_matching").click().run()
+
+    assert not app.exception
+    assert any("超过 300 字" in error.value for error in app.error)
+
+
 def test_missing_resume_and_statements_shows_error(advisors_file: Path) -> None:
     app = AppTest.from_file(str(APP), default_timeout=30).run()
     app.run()
@@ -294,6 +320,25 @@ def test_new_upload_replaces_ledger_and_invalidates_match(
     assert any("Database course project" in item.value for item in app.markdown)
     goto(app, "② 导师匹配")
     assert any("材料已更新" in info.value for info in app.info)
+
+
+def test_matching_after_new_upload_does_not_crash(
+    advisors_file: Path, tmp_path: Path
+) -> None:
+    """上传新材料后再次匹配，不能因为清理了导师索引状态而崩溃。"""
+    app = run_matching_flow(
+        AppTest.from_file(str(APP), default_timeout=30).run(),
+        target="信息检索",
+        statement="完成信息检索方向的课程项目",
+    )
+    assert app.session_state["result"] is not None
+
+    content = make_pdf(tmp_path / "new.pdf", ["Database course project"])
+    upload(app, "new.pdf", content)
+    app.button(key="run_matching").click().run()
+
+    assert not app.exception
+    assert app.session_state["result"] is not None
 
 
 def test_uploaded_english_pdf_is_parsed(advisors_file: Path, tmp_path: Path) -> None:
