@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import re
 
+from advisor_match.guards.injection import wrap_untrusted
+from advisor_match.guards.sensitive import redact_sensitive_text
 from advisor_match.llm import prompts
 from advisor_match.llm.client import LLMClient
 from advisor_match.schemas import (
@@ -32,6 +34,9 @@ DIMENSION_LABELS = {
     "experience": "项目经历",
     "resource": "资源条件",
 }
+
+#: 可作为邮件事实依据的台账类型；教育/获奖记录不作为研究契合度材料。
+EMAIL_LEDGER_KINDS = {"paper", "course_project", "internship", "skill", "other"}
 
 SIGNATURE_PLACEHOLDER = "（请在发送前填写您的姓名、院系与联系方式）"
 
@@ -187,12 +192,31 @@ def _llm_draft(
     signature: str,
     student_points: list[str] | None,
 ) -> EmailDraft | None:
+    # 进入模型的材料先脱敏；教育/获奖记录不作为邮件事实依据，避免院校/GPA 进入提示词。
+    ledger_payload = []
+    for record in ledger.values():
+        if record.kind not in EMAIL_LEDGER_KINDS:
+            continue
+        item = record.model_dump()
+        item["statement"] = redact_sensitive_text(record.statement)[0]
+        item["evidence"] = [
+            {**evidence, "quote": redact_sensitive_text(evidence["quote"])[0]}
+            for evidence in item["evidence"]
+        ]
+        ledger_payload.append(item)
+    cleaned_points = [
+        redact_sensitive_text(point)[0] for point in (student_points or [])
+    ]
     user = prompts.EMAIL_USER.format(
-        student_points="\n".join(student_points or []) or "（学生未提供）",
-        ledger_json=json.dumps(
-            [record.model_dump() for record in ledger.values()], ensure_ascii=False
+        student_points=wrap_untrusted(
+            "\n".join(cleaned_points) or "（学生未提供）",
+            source="student_points",
         ),
-        match_json=match.model_dump_json(),
+        ledger_json=wrap_untrusted(
+            json.dumps(ledger_payload, ensure_ascii=False),
+            source="student_ledger",
+        ),
+        match_json=wrap_untrusted(match.model_dump_json(), source="advisor_match"),
     )
     # 模型偶尔会漏段或输出非 JSON；重试一次，仍失败才退回模板。
     for _ in range(2):

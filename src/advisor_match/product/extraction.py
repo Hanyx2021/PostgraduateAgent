@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 
 from advisor_match.guards.injection import wrap_untrusted
+from advisor_match.guards.sensitive import redact_sensitive_text
 from advisor_match.ledger.build import quote_is_grounded
 from advisor_match.llm import prompts
 from advisor_match.llm.client import LLMClient
@@ -47,6 +48,9 @@ def extract_records(
 ) -> ExtractionResult:
     cleaned, warnings = redact_material(text)
     warnings = list(warnings)
+    cleaned, sensitive_hits = redact_sensitive_text(cleaned)
+    if sensitive_hits:
+        warnings.append(f"{len(sensitive_hits)} 处敏感信息已移除")
 
     user = prompts.EXTRACTION_USER.format(
         doc_id=doc_id,

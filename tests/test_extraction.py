@@ -95,6 +95,25 @@ def test_redacts_name_and_contact_before_sending() -> None:
     assert "韩宇轩" not in llm.user
 
 
+def test_redacts_school_gender_and_labeled_fields_before_sending() -> None:
+    text = (
+        "姓名：韩宇轩\n"
+        "性别：女\n"
+        "籍贯：江苏\n"
+        "学校：清华大学\n"
+        "GPA：3.9\n"
+        "电话：13800138000\n"
+        "完成多模态检索增强生成的课程项目"
+    )
+    llm = FakeLLM(response([]))
+
+    extract_records(text, llm)
+
+    for value in ("韩宇轩", "女", "江苏", "清华大学", "3.9", "13800138000"):
+        assert value not in llm.user
+    assert "多模态检索增强生成" in llm.user
+
+
 def test_invalid_llm_output_falls_back_to_line_parser() -> None:
     llm = FakeLLM("这不是 JSON")
     result = extract_records(RESUME, llm)

@@ -17,6 +17,8 @@ import jieba
 import numpy as np
 
 from advisor_match.config import settings
+from advisor_match.guards.injection import wrap_untrusted
+from advisor_match.guards.sensitive import redact_sensitive_text
 from advisor_match.ledger.build import quote_is_grounded
 from advisor_match.llm import prompts
 from advisor_match.llm.client import LLMClient
@@ -191,19 +193,39 @@ def _llm_points(
             for admission in advisor.admissions
         ],
     }
+    # 教育/获奖记录不作为研究方向证据，也不应把院校、GPA 等送给模型。
     ledger_payload = [
-        {"id": record.id, "kind": record.kind, "statement": record.statement, "status": record.status}
+        {
+            "id": record.id,
+            "kind": record.kind,
+            "statement": redact_sensitive_text(record.statement)[0],
+            "status": record.status,
+        }
         for record in ledger.values()
+        if record.kind in EVIDENCE_KINDS
     ]
     # 把合并后的原文拆成条目列表，让模型只能挑单条，不能拼出一句宽泛的"相关"。
+    # 邮箱/URL 是联系人元数据，不能作为研究契合度的引文。
     source_items = {
-        doc_id: [item.strip() for item in re.split(r"[，,、;；]", text) if item.strip()]
+        doc_id: [
+            item.strip()
+            for item in re.split(r"[，,、;；]", text)
+            if item.strip()
+            and "@" not in item
+            and not item.lower().startswith(("http://", "https://"))
+        ]
         for doc_id, text in sources.items()
     }
     user = prompts.RERANK_USER.format(
-        ledger_json=json.dumps(ledger_payload, ensure_ascii=False),
-        advisor_json=json.dumps(advisor_payload, ensure_ascii=False),
-        sources_json=json.dumps(source_items, ensure_ascii=False),
+        ledger_json=wrap_untrusted(
+            json.dumps(ledger_payload, ensure_ascii=False), source="student_ledger"
+        ),
+        advisor_json=wrap_untrusted(
+            json.dumps(advisor_payload, ensure_ascii=False), source="advisor_data"
+        ),
+        sources_json=wrap_untrusted(
+            json.dumps(source_items, ensure_ascii=False), source="advisor_sources"
+        ),
     )
     data = None
     for _ in range(2):
