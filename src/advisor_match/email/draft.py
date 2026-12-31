@@ -16,7 +16,11 @@ import json
 import re
 
 from advisor_match.guards.injection import wrap_untrusted
-from advisor_match.guards.sensitive import redact_sensitive_text
+from advisor_match.guards.placeholders import (
+    PlaceholderVault,
+    build_vault,
+    mask_model_text,
+)
 from advisor_match.llm import prompts
 from advisor_match.llm.client import LLMClient
 from advisor_match.schemas import (
@@ -35,10 +39,120 @@ DIMENSION_LABELS = {
     "resource": "资源条件",
 }
 
-#: 可作为邮件事实依据的台账类型；教育/获奖记录不作为研究契合度材料。
-EMAIL_LEDGER_KINDS = {"paper", "course_project", "internship", "skill", "other"}
+#: 可作为邮件事实依据的台账类型；包含教育/获奖记录，便于写出个人成绩。
+EMAIL_LEDGER_KINDS = {"education", "paper", "course_project", "internship", "award", "skill", "other"}
 
 SIGNATURE_PLACEHOLDER = "（请在发送前填写您的姓名、院系与联系方式）"
+
+#: 成绩类台账记录（GPA/学分绩/排名），模板与模型草稿都必须写出。
+_ACADEMIC_RECORD = re.compile(
+    r"(?:GPA|绩点|学分绩|平均分|成绩排名|年级排名|专业排名|排名)\s*[:：]?\s*\d",
+    re.I,
+)
+
+
+def _academic_records(ledger: dict[str, LedgerRecord]) -> list[LedgerRecord]:
+    return [
+        record
+        for record in ledger.values()
+        if record.kind == "education" and _ACADEMIC_RECORD.search(record.statement)
+    ]
+
+
+def _academic_sentence_text(statement: str) -> str:
+    """把台账里“GPA：3.93，年级排名：22/178”写成有主语的自然句子。"""
+    label = r"(GPA|绩点|学分绩|平均分|成绩排名|年级排名|专业排名|排名)"
+
+    def with_wei(match: re.Match[str]) -> str:
+        name = match.group(1)
+        return f"{name} 为 " if name.isascii() else f"{name}为 "
+
+    text = statement.strip().rstrip("。")
+    text = re.sub(label + r"\s*[:：]\s*", with_wei, text, flags=re.I)
+    text = re.sub(label + r"\s+(?=\d)", with_wei, text, flags=re.I)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text.startswith("我"):
+        if "本科" in text:
+            text = f"我{text}"
+        else:
+            text = f"我本科期间 {text}"
+    return _with_period(text)
+
+
+def ensure_academic(draft: EmailDraft, ledger: dict[str, LedgerRecord]) -> EmailDraft:
+    """保证邮件里一定有个人成绩，并放在 fit 段开头（紧接问候，不埋在结尾）。"""
+    academic = _academic_records(ledger)
+    if not academic:
+        return draft
+    academic_ids = {record.id for record in academic}
+    academic_by_id = {record.id: record for record in academic}
+
+    def naturalize(sentence: EmailSentence) -> EmailSentence:
+        """模板/模型若直接抄了台账原句（GPA：3.93），改成自然表述。"""
+        for ref in sentence.ledger_refs:
+            record = academic_by_id.get(ref)
+            if record is None:
+                continue
+            raw_sentence = re.sub(r"\s*[:：]\s*", " ", sentence.text.strip().rstrip("。"))
+            raw_statement = re.sub(r"\s*[:：]\s*", " ", record.statement.strip().rstrip("。"))
+            if raw_sentence == raw_statement:
+                return sentence.model_copy(
+                    update={"text": _academic_sentence_text(record.statement)}
+                )
+        return sentence
+
+    # 1) 把已有的成绩句从各段取出；如果某段只有这一句，则保留在原段。
+    academic_sentences: list[EmailSentence] = []
+    for paragraph in draft.paragraphs:
+        if paragraph.role == "fit":
+            continue
+        kept = []
+        for sentence in paragraph.sentences:
+            if set(sentence.ledger_refs) & academic_ids and len(paragraph.sentences) > 1:
+                academic_sentences.append(naturalize(sentence))
+            else:
+                kept.append(sentence)
+        paragraph.sentences = kept
+
+    fit = next((paragraph for paragraph in draft.paragraphs if paragraph.role == "fit"), None)
+    fit_sentences = list(fit.sentences) if fit is not None else []
+    ordered: list[EmailSentence] = []
+    rest: list[EmailSentence] = []
+    for sentence in fit_sentences:
+        if set(sentence.ledger_refs) & academic_ids:
+            ordered.append(naturalize(sentence))
+        else:
+            rest.append(sentence)
+    ordered.extend(academic_sentences)
+
+    used_refs = {ref for sentence in ordered for ref in sentence.ledger_refs}
+    existing_text = "".join(sentence.text for sentence in ordered)
+    for record in academic:
+        statement = record.statement.strip()
+        if not statement or record.id in used_refs or statement.rstrip("。") in existing_text:
+            continue
+        sentence = EmailSentence(
+            text=_academic_sentence_text(statement),
+            kind="fact",
+            ledger_refs=[record.id],
+        )
+        ordered.append(sentence)
+        used_refs.add(record.id)
+        existing_text += sentence.text
+
+    if fit is not None:
+        fit.sentences = ordered + rest
+    elif ordered:
+        new_fit = EmailParagraph(role="fit", sentences=ordered + rest)
+        # 放在问候段之后，保证开头就能看到成绩
+        greeting_index = next(
+            (index for index, p in enumerate(draft.paragraphs) if p.role == "greeting"), None
+        )
+        if greeting_index is None:
+            draft.paragraphs.insert(0, new_fit)
+        else:
+            draft.paragraphs.insert(greeting_index + 1, new_fit)
+    return draft
 
 
 def _sentence(text: str, *, kind: str, refs: list[str] | None = None) -> EmailSentence:
@@ -94,6 +208,9 @@ def _template_draft(
         sentences=[
             _sentence(f"尊敬的{_teacher_name(contact.display_name)}：您好！", kind="greeting"),
             _sentence("我是准备申请推免的本科生，冒昧写信向您请教。", kind="greeting"),
+            _sentence(
+                "我认真了解了您的研究方向，希望能有机会向您进一步学习和请教。", kind="intent"
+            ),
         ],
     )
 
@@ -111,6 +228,23 @@ def _template_draft(
                 refs=point.student_ledger_refs,
             )
         )
+    # 补充材料里的具体成绩与经历，避免邮件只有一两句泛泛的契合结论。
+    priority = ["education", "paper", "internship", "course_project", "award", "skill", "other"]
+    ordered_records = sorted(
+        ledger.values(), key=lambda record: priority.index(record.kind) if record.kind in priority else 99
+    )
+    existing_text = "".join(sentence.text for sentence in fit_sentences)
+    added = 0
+    for record in ordered_records:
+        if added >= 6:
+            break
+        statement = record.statement.strip()
+        if not statement or statement.rstrip("。") in existing_text:
+            continue
+        fit_sentences.append(
+            _sentence(_with_period(statement), kind="fact", refs=[record.id])
+        )
+        added += 1
     if not fit_sentences:
         fit_sentences.append(
             _sentence("我认真读过您近期的研究工作，希望有机会进一步了解课题组的方向。", kind="intent")
@@ -126,12 +260,17 @@ def _template_draft(
     ]
     if not gap_sentences:
         gap_sentences.append(_sentence("我也希望了解您对申请者背景的具体期待。", kind="intent"))
+    gap_sentences.append(
+        _sentence("这些方面我会在后续学习中继续补强，也期待能得到您的指导。", kind="intent")
+    )
     gap = EmailParagraph(role="gap", sentences=gap_sentences)
 
     closing = EmailParagraph(
         role="closing",
         sentences=[
             _sentence("随信附上简历与成绩单，期待您的回复。", kind="intent"),
+            _sentence("感谢您在百忙之中阅读此信。", kind="greeting"),
+            _sentence("如有机会，我非常愿意向您进一步介绍上述工作。", kind="intent"),
             _sentence(f"祝好！\n{signature}", kind="greeting"),
         ],
     )
@@ -176,9 +315,11 @@ def _extract_json(raw: str) -> dict:
 
 
 def _signature_sentence(closing: EmailParagraph, signature: str) -> EmailSentence:
-    """模型常漏署名；已经有"此致/敬礼"时只补姓名，避免重复寒暄。"""
+    """模型常漏署名；已经有祝福语时只补署名，避免"祝您…！祝好！"这类重复寒暄。"""
     closing_text = "".join(sentence.text for sentence in closing.sentences)
-    if any(marker in closing_text for marker in ("此致", "敬礼", "祝好", "顺颂")):
+    if any(marker in closing_text for marker in ("此致", "敬礼", "祝好", "顺颂")) or re.search(
+        r"祝[您你]", closing_text
+    ):
         return EmailSentence(text=f"\n{signature}", kind="greeting")
     return EmailSentence(text=f"祝好！\n{signature}", kind="greeting")
 
@@ -191,21 +332,22 @@ def _llm_draft(
     *,
     signature: str,
     student_points: list[str] | None,
+    vault: PlaceholderVault,
 ) -> EmailDraft | None:
-    # 进入模型的材料先脱敏；教育/获奖记录不作为邮件事实依据，避免院校/GPA 进入提示词。
+    # 进入模型的材料先做隐私脱敏并用占位符替换姓名/邮箱/学分绩，同时移除人口属性。
     ledger_payload = []
     for record in ledger.values():
         if record.kind not in EMAIL_LEDGER_KINDS:
             continue
         item = record.model_dump()
-        item["statement"] = redact_sensitive_text(record.statement)[0]
+        item["statement"] = mask_model_text(record.statement, vault)[0]
         item["evidence"] = [
-            {**evidence, "quote": redact_sensitive_text(evidence["quote"])[0]}
+            {**evidence, "quote": mask_model_text(evidence["quote"], vault)[0]}
             for evidence in item["evidence"]
         ]
         ledger_payload.append(item)
     cleaned_points = [
-        redact_sensitive_text(point)[0] for point in (student_points or [])
+        mask_model_text(point, vault)[0] for point in (student_points or [])
     ]
     user = prompts.EMAIL_USER.format(
         student_points=wrap_untrusted(
@@ -229,7 +371,9 @@ def _llm_draft(
                         EmailSentence(
                             **{
                                 **sentence,
-                                "text": _clean_text(str(sentence.get("text", ""))),
+                                "text": _clean_text(
+                                    vault.restore(str(sentence.get("text", "")))
+                                ),
                             }
                         )
                         for sentence in paragraph["sentences"]
@@ -259,9 +403,16 @@ def _llm_draft(
                     paragraph for paragraph in paragraphs if paragraph.role == "closing"
                 )
                 closing.sentences.append(_signature_sentence(closing, signature))
+            subject = _clean_text(vault.restore(str(data["subject"])))
+            advisor_name = contact.display_name
+            if not (
+                (advisor_name in subject or "老师" in subject)
+                and any(word in subject for word in ("推免", "自荐"))
+            ):
+                subject = f"推免自荐｜{_teacher_name(advisor_name)}"
             return EmailDraft(
                 recipient=contact,
-                subject=_clean_text(str(data["subject"])),
+                subject=subject,
                 paragraphs=paragraphs,
             )
         except Exception:  # noqa: BLE001 - 模型不可用/输出异常都进入重试
@@ -277,6 +428,7 @@ def build_draft(
     student_voice_samples: list[str] | None = None,
     student_signature: str | None = None,
     llm: LLMClient | None = None,
+    vault: PlaceholderVault | None = None,
 ) -> EmailDraft:
     """生成草稿。
 
@@ -284,6 +436,12 @@ def build_draft(
     对不上的丢弃；"写什么"的决定权仍在学生手里（幻灯片 5）。
     ``student_signature``：署名由学生在生成时填写，不进入画像、不落库。
     """
+    if vault is None:
+        text = "\n".join(
+            [record.statement for record in ledger.values()]
+            + [evidence.quote for record in ledger.values() for evidence in record.evidence]
+        )
+        vault = build_vault(text)
     signature = (student_signature or "").strip() or SIGNATURE_PLACEHOLDER
     if llm is not None:
         draft = _llm_draft(
@@ -293,22 +451,29 @@ def build_draft(
             llm,
             signature=signature,
             student_points=student_voice_samples,
+            vault=vault,
         )
         if draft is not None:
-            return draft
-    return _template_draft(
-        match,
-        contact,
+            return ensure_academic(draft, ledger)
+    return ensure_academic(
+        _template_draft(
+            match,
+            contact,
+            ledger,
+            signature=signature,
+            student_points=student_voice_samples,
+        ),
         ledger,
-        signature=signature,
-        student_points=student_voice_samples,
     )
 
 
-def render_plain_text(draft: EmailDraft, ledger: dict[str, LedgerRecord]) -> str:
+def render_plain_text(
+    draft: EmailDraft, ledger: dict[str, LedgerRecord], *, vault: PlaceholderVault | None = None
+) -> str:
     """渲染成可直接粘贴的纯文本。
 
-    逐句确认通过后才应调用；本函数不发送任何东西。
+    逐句确认通过后才应调用；本函数不发送任何东西。若最终文本中仍有占位符，
+    在这里用本地映射还原为姓名、邮箱、学分绩等真实内容。
     """
     lines = [f"收件人：{draft.recipient.display_name} <{draft.recipient.email}>", f"主题：{draft.subject}", ""]
     for paragraph in draft.paragraphs:
@@ -321,4 +486,5 @@ def render_plain_text(draft: EmailDraft, ledger: dict[str, LedgerRecord]) -> str
             text = text.replace("。祝好", "。\n祝好").replace("。此致", "。\n此致")
         lines.append(_clean_text(text, keep_newlines=True))
         lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+    rendered = "\n".join(lines).rstrip() + "\n"
+    return vault.restore(rendered) if vault is not None else rendered

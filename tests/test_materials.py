@@ -87,11 +87,11 @@ def test_extracts_english_signature() -> None:
     assert signature == "Alex Chen　Example University"
 
 
-def test_redacts_english_name_and_contact() -> None:
+def test_redacts_english_phone_but_keeps_name_and_email() -> None:
     cleaned, warnings = redact_material(ENGLISH_RESUME)
-    assert "Alex Chen" not in cleaned
+    assert "Alex Chen" in cleaned
+    assert "alex.chen@example.com" in cleaned
     assert "+86" not in cleaned
-    assert "alex.chen@example.com" not in cleaned
     assert "computer vision" in cleaned
     assert warnings
 
@@ -115,8 +115,35 @@ def test_extracts_signature_from_explicit_name_field() -> None:
     assert extract_signature(text) == "李四　某某大学 计算机学院"
 
 
+def test_extracts_school_name_even_with_dates() -> None:
+    text = "姓名：林晓\n本科　计算机科学与技术　示例大学　2022.09–2026.06"
+    assert extract_signature(text) == "林晓　示例大学"
+
+
+def test_extracts_name_from_markdown_heading() -> None:
+    text = "# 王可\n\n- 邮箱：wangke@example.com\n\n## 教育背景\n示例大学 计算机科学与技术系 本科 2021.09-2025.06"
+    signature = extract_signature(text)
+    assert signature is not None
+    assert signature.startswith("王可")
+    assert "示例大学" in signature
+
+
+def test_extracts_compound_surname_name() -> None:
+    text = "欧阳娜娜\n清华大学 计算机系\n完成检索项目"
+    signature = extract_signature(text)
+    assert signature is not None
+    assert signature.startswith("欧阳娜娜")
+    assert "清华大学" in signature
+
+
 def test_missing_signature_returns_none() -> None:
     assert extract_signature("完成课程项目\n熟悉 Python") is None
+
+
+def test_basic_info_lines_are_not_ledger_statements() -> None:
+    text = "姓名：林晓\n性别：女\n学校：示例大学\n完成检索项目"
+    statements, _ = statements_from_text(text)
+    assert statements == ["完成检索项目"]
 
 
 def test_removes_contact_information() -> None:

@@ -86,22 +86,27 @@ def test_returns_suggested_directions() -> None:
     assert result.directions == ["信息检索", "多模态学习"]
 
 
-def test_redacts_name_and_contact_before_sending() -> None:
+def test_redacts_phone_and_uses_placeholders_before_sending() -> None:
     llm = FakeLLM(response([]))
     extract_records(RESUME, llm)
 
+    assert "[姓名]" in llm.user
+    assert "[邮箱]" in llm.user
     assert "han@example.com" not in llm.user
     assert "13800138000" not in llm.user
     assert "韩宇轩" not in llm.user
 
 
-def test_redacts_school_gender_and_labeled_fields_before_sending() -> None:
+def test_model_input_keeps_school_but_masks_applicant_info() -> None:
     text = (
         "姓名：韩宇轩\n"
         "性别：女\n"
         "籍贯：江苏\n"
         "学校：清华大学\n"
         "GPA：3.9\n"
+        "身份证号：110101199001011234\n"
+        "家庭住址：北京市海淀区示例路 1 号\n"
+        "病历：曾患哮喘，长期用药\n"
         "电话：13800138000\n"
         "完成多模态检索增强生成的课程项目"
     )
@@ -109,9 +114,125 @@ def test_redacts_school_gender_and_labeled_fields_before_sending() -> None:
 
     extract_records(text, llm)
 
-    for value in ("韩宇轩", "女", "江苏", "清华大学", "3.9", "13800138000"):
+    assert "[姓名]" in llm.user
+    assert "[学分绩]" in llm.user
+    assert "清华大学" in llm.user
+    # 标签（GPA）保留给模型理解上下文，具体数值 3.9 被占位符替换
+    assert "GPA" in llm.user
+    for value in (
+        "韩宇轩",
+        "女",
+        "江苏",
+        "3.9",
+        "110101199001011234",
+        "北京市海淀区示例路 1 号",
+        "曾患哮喘",
+        "13800138000",
+    ):
         assert value not in llm.user
     assert "多模态检索增强生成" in llm.user
+
+
+def test_extraction_restores_placeholders_before_grounding() -> None:
+    llm = FakeLLM(
+        response(
+            [
+                {
+                    "kind": "other",
+                    "statement": "[姓名]的联系邮箱是 [邮箱]",
+                    "status": None,
+                    "locator": "页尾",
+                    "quote": "[姓名]",
+                }
+            ]
+        )
+    )
+    result = extract_records(RESUME, llm)
+
+    assert "[姓名]" in llm.user
+    assert "韩宇轩" not in llm.user
+    assert result.records[0].statement == "韩宇轩的联系邮箱是 han@example.com"
+    assert result.records[0].evidence[0].quote == "韩宇轩"
+
+
+def test_academic_record_is_appended_from_local_text() -> None:
+    text = (
+        "韩宇轩\n"
+        "清华大学 计算机科学与技术系 本科\n"
+        "GPA 4.0/4.0　　年级排名 1/197\n"
+        "完成多模态检索增强生成的课程项目\n"
+    )
+    result = extract_records(text, FakeLLM(response([])))
+
+    academic = [record for record in result.records if record.kind == "education"]
+    assert academic
+    assert "GPA 4.0/4.0" in academic[-1].statement
+    assert "年级排名 1/197" in academic[-1].statement
+    assert academic[-1].evidence[0].quote
+
+
+def test_academic_record_is_placed_next_to_education() -> None:
+    text = (
+        "韩宇轩\n"
+        "清华大学 计算机科学与技术系 本科\n"
+        "GPA 4.0/4.0　　年级排名 1/197\n"
+        "完成多模态检索增强生成的课程项目\n"
+    )
+    llm = FakeLLM(
+        response(
+            [
+                {
+                    "kind": "education",
+                    "statement": "本科就读于清华大学计算机科学与技术系。",
+                    "status": None,
+                    "locator": "教育背景",
+                    "quote": "清华大学 计算机科学与技术系 本科",
+                },
+                {
+                    "kind": "course_project",
+                    "statement": "完成多模态检索增强生成的课程项目",
+                    "status": None,
+                    "locator": "项目",
+                    "quote": "完成多模态检索增强生成的课程项目",
+                },
+            ]
+        )
+    )
+    result = extract_records(text, llm)
+
+    assert [record.kind for record in result.records] == [
+        "education",
+        "education",
+        "course_project",
+    ]
+    assert "GPA 4.0/4.0" in result.records[1].statement
+    assert [record.id for record in result.records] == ["L-0001", "L-0002", "L-0003"]
+
+
+def test_academic_record_appended_even_when_only_quote_contains_gpa() -> None:
+    text = "韩宇轩\n本科：清华大学计算机系 2021.9-2025.6 GPA：3.93 年级排名：22/178\n完成课程项目\n"
+    llm = FakeLLM(
+        response(
+            [
+                {
+                    "kind": "education",
+                    "statement": "本科就读于清华大学计算机系，2025年9月起攻读博士。",
+                    "status": None,
+                    "locator": "教育背景",
+                    "quote": "本科：清华大学计算机系 2021.9-2025.6 GPA：3.93 年级排名：22/178",
+                }
+            ]
+        )
+    )
+    result = extract_records(text, llm)
+
+    academic = [
+        record
+        for record in result.records
+        if record.kind == "education" and "3.93" in record.statement
+    ]
+    assert academic
+    assert "22/178" in academic[0].statement
 
 
 def test_invalid_llm_output_falls_back_to_line_parser() -> None:

@@ -11,10 +11,10 @@ import hashlib
 import io
 import re
 
-MAX_LINES = 50
+MAX_LINES = 80
 MAX_CHARS = 300
 
-_BULLET = re.compile(r"^\s*(?:[-*•]|\d+[.、)]|\(\d+\))\s*")
+_BULLET = re.compile(r"^\s*(?:[-*•▪◆➢▸·]|\d+[.、)]|\(\d+\))\s*")
 _HEADING = re.compile(r"^\s*#+\s*")
 _CN_SECTION = re.compile(r"^[一二三四五六七八九十]+[、.]\s*")
 _CONTACT = re.compile(
@@ -29,7 +29,56 @@ _CONTACT_LABEL = re.compile(
     r"\s*[:：].*$",
     re.I,
 )
-_NAME_LABEL = re.compile(r"^(?:姓名|name)\s*[:：]", re.I)
+#: 成绩/排名片段，用于生成邮件必带的个人成绩陈述。
+_ACADEMIC_METRIC = re.compile(
+    r"(?:GPA|绩点|学分绩|平均分|成绩排名|年级排名|专业排名|排名)\s*[:：]?\s*"
+    r"(?:\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?"
+    r"(?:\s*[（(]?\s*(?:前|top)\s*\d+(?:\.\d+)?\s*%?\s*[）)]?)?|"
+    r"(?:前|top)\s*\d+(?:\.\d+)?\s*%)"
+    r"(?:\s*,?\s*ranked\s+top\s+\d+(?:\.\d+)?\s*%)?",
+    re.I,
+)
+#: 个人基本信息行（姓名、性别、籍贯、学校等）。这些信息保留在材料里用于署名与上下文，
+#: 但不是"成果陈述"，不应进入成果台账。
+_BASIC_INFO_LINE = re.compile(
+    r"^(?:姓名|名字|性别|出生日期|出生年月|生日|年龄|籍贯|生源地|民族|政治面貌|"
+    r"婚姻状况|学校|院校|毕业院校|院系|学院|专业|年级|"
+    r"电话|手机号?|联系电话|联系方式|邮箱|电子邮箱|微信|微信号)\s*[:：]"
+)
+
+
+def is_basic_info_line(line: str) -> bool:
+    """判断一行是否只是个人基本信息（不是成果陈述）。"""
+    return bool(_BASIC_INFO_LINE.match(line.strip()))
+
+
+def extract_academic_info(text: str) -> tuple[str, list[str]] | None:
+    """从材料中提取 GPA/学分绩/排名，返回（陈述, 原文行列表）。
+
+    成绩不参与匹配排序，但邮件需要包含；单独成一条 education 台账记录。
+    """
+    metrics: list[str] = []
+    quotes: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        found = [match.group(0).strip() for match in _ACADEMIC_METRIC.finditer(line)]
+        if not found:
+            continue
+        for item in found:
+            if item not in metrics:
+                metrics.append(item)
+        if line[:800] not in quotes:
+            quotes.append(line[:800])
+    if not metrics:
+        return None
+    return "，".join(metrics)[:300], quotes
+
+
+def is_academic_statement(statement: str) -> bool:
+    """判断一条陈述是否是成绩/排名（应归入 education，不参与匹配排序）。"""
+    return bool(_ACADEMIC_METRIC.search(statement))
 
 #: 英文姓名：2–3 个首字母大写的单词（"Alex Chen" / "Alex J. Chen"）。
 _LATIN_NAME = re.compile(r"^[A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){1,2}$")
@@ -39,7 +88,9 @@ _LATIN_NAME_STOP = {
     "awards", "honors", "summary", "university", "college", "institute", "school",
     "department", "national", "scholarship", "computer", "vision", "science",
     "engineering", "information", "machine", "learning", "data", "artificial",
-    "intelligence",
+    "intelligence", "work", "experience", "internship", "publications", "languages",
+    "interests", "references", "profile", "objective", "achievements", "volunteer",
+    "activities", "competitions", "technical", "software",
 }
 
 _DEGREE = re.compile(r"\b(?:B\.?Eng|B\.?Sc?|M\.?S|M\.?Eng|Ph\.?D|Bachelor|Master|Doctor)\b", re.I)
@@ -69,6 +120,17 @@ _SURNAMES = set(
     "蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛"
     "闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤"
 )
+#: 复姓（欧阳、司马等）。
+_COMPOUND_SURNAMES = {
+    "欧阳", "太史", "端木", "上官", "司马", "东方", "独孤", "南宫", "万俟", "闻人",
+    "夏侯", "诸葛", "尉迟", "公羊", "赫连", "澹台", "皇甫", "宗政", "濮阳", "公冶",
+    "太叔", "申屠", "公孙", "慕容", "仲孙", "钟离", "长孙", "宇文", "司徒", "鲜于",
+    "司空", "闾丘", "子车", "亓官", "司寇", "巫马", "公西", "颛孙", "壤驷", "公良",
+    "漆雕", "乐正", "宰父", "谷梁", "拓跋", "夹谷", "轩辕", "令狐", "段干", "百里",
+    "呼延", "东郭", "南门", "羊舌", "微生", "公户", "公玉", "公仪", "梁丘", "公仲",
+    "公上", "公门", "公山", "公坚", "左丘", "公伯", "西门", "公祖", "第五", "公乘",
+    "贯丘", "公皙", "南荣", "东里", "东宫", "仲长", "子书", "子桑", "即墨", "达奚",
+}
 
 
 def _looks_like_name(line: str) -> bool:
@@ -77,7 +139,7 @@ def _looks_like_name(line: str) -> bool:
         return False
     if not all("一" <= char <= "鿿" for char in text):
         return False
-    return text[0] in _SURNAMES
+    return text[0] in _SURNAMES or text[:2] in _COMPOUND_SURNAMES
 
 
 def _looks_like_latin_name(line: str) -> bool:
@@ -92,11 +154,21 @@ def _looks_like_latin_name(line: str) -> bool:
 
 
 def _is_education_line(line: str) -> bool:
-    """教育背景不是成果；按行解析时直接跳过，避免混进台账。"""
+    """教育背景、成绩与排名不是科研成果；按行解析时跳过，避免进入匹配证据。"""
     text = line.strip()
-    if re.match(r"(?i)^(?:GPA|Education)\b", text):
+    if re.match(
+        r"(?i)^(?:GPA|Education|绩点|学分绩|平均分|成绩排名|年级排名|专业排名|排名)",
+        text,
+    ):
         return True
     if _CN_EDU.match(text) and ("大学" in text or "学院" in text):
+        return True
+    # "XX大学 XX系 本科 预计…毕业" 这类教育行（短行）跳过，避免学历/院校进入匹配。
+    if (
+        re.search(r"(?:本科|硕士|博士|研究生)", text)
+        and any(key in text for key in ("大学", "学院", "研究所"))
+        and len(text) <= 60
+    ):
         return True
     return bool(
         _DEGREE.search(text)
@@ -156,7 +228,7 @@ def statements_from_text(
             removed_contacts += 1
         if not line:
             continue
-        if _is_section_title(line) or _looks_like_name(line):
+        if _is_section_title(line) or _looks_like_name(line) or is_basic_info_line(line):
             continue
         if line_no < 10 and _looks_like_latin_name(line):
             continue
@@ -279,8 +351,70 @@ def extract_pdf_text(data: bytes, *, max_pages: int = 20) -> tuple[str, list[str
     return "\n".join(chunks), warnings
 
 
+_DATE_RANGE = re.compile(
+    r"\d{4}\s*[.\-/年]\s*\d{0,2}\s*月?"
+    r"(?:\s*[–—\-~～至到]+\s*(?:\d{4}\s*[.\-/年]\s*)?\d{0,2}\s*月?)?"
+)
+_SCHOOL_TOKEN_SPLIT = re.compile(r"[\s　,，;；|]+")
+_SCHOOL_PREFIX = re.compile(
+    r"^(?:本科|硕士|博士|研究生|就读于|就读|毕业于|毕业|来自|学校|院校|院系|"
+    r"就读院校|本科院校|毕业院校|所在院系)\s*[：:]?\s*"
+)
+_SCHOOL_TOKEN = re.compile(r"^[一-龥A-Za-z·]{2,20}(?:大学|学院|研究院|研究所|中心)$")
+_DEPARTMENT_TOKEN = re.compile(r"(?:系|学院|研究院|研究所|中心)$")
+
+
+def _extract_school(lines: list[str], name: str, max_affiliation: int) -> str | None:
+    """从教育经历行里取学校名，容忍日期、序号等干扰（如 "示例大学 2022.09–2026.06"）。"""
+    for line in lines[:20]:
+        cleaned = re.sub(r"[（(][^）)]*[）)]", "", line)
+        cleaned = _DATE_RANGE.sub(" ", cleaned)
+        cleaned = _CONTACT_LABEL.sub("", cleaned)
+        tokens = [
+            token
+            for token in (
+                part.strip(" ：:，,。.;；|-–—") for part in _SCHOOL_TOKEN_SPLIT.split(cleaned)
+            )
+            if token
+        ]
+        for index, token in enumerate(tokens):
+            if token == name:
+                continue
+            candidate = _SCHOOL_PREFIX.sub("", token)
+            if not _SCHOOL_TOKEN.match(candidate) or len(candidate) > max_affiliation:
+                continue
+            parts = [candidate]
+            if index + 1 < len(tokens):
+                department = _SCHOOL_PREFIX.sub("", tokens[index + 1])
+                if _DEPARTMENT_TOKEN.search(department) and len(department) <= max_affiliation:
+                    parts.append(department)
+            result = " ".join(parts)
+            if len(result) <= max_affiliation:
+                return result
+    return None
+
+
+def _line_priority(lines: list[str]) -> list[int]:
+    """姓名常写在页首页尾、紧挨联系方式；这些位置优先，其他行兜底。"""
+    order: list[int] = []
+    contact_lines = [
+        index
+        for index, line in enumerate(lines)
+        if _CONTACT.search(line) or _CONTACT_LABEL.search(line)
+    ]
+    for index in contact_lines:
+        for offset in range(-3, 4):
+            candidate = index + offset
+            if 0 <= candidate < len(lines) and candidate not in order:
+                order.append(candidate)
+    for index in range(len(lines)):
+        if index not in order:
+            order.append(index)
+    return order
+
+
 def extract_signature(text: str, *, max_affiliation: int = 30) -> str | None:
-    """从材料里提取署名：姓名 + 学校/院系行（如果有）。"""
+    """从材料里提取署名：姓名 + 学校/院系（如果有）。"""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     name: str | None = None
 
@@ -293,12 +427,14 @@ def extract_signature(text: str, *, max_affiliation: int = 30) -> str | None:
     if match:
         name = match.group(1)
     else:
-        for line in lines[:10]:
-            if _looks_like_name(line):
-                name = line
+        for index in _line_priority(lines):
+            candidate = re.sub(r"^\s*(?:[#>*\-]+|\d+[.、)])\s*", "", lines[index]).strip()
+            if _looks_like_name(candidate):
+                name = candidate
                 break
     if not name:
-        for line in lines[:10]:
+        for index in _line_priority(lines):
+            line = lines[index]
             if _looks_like_latin_name(line):
                 name = _CONTACT_LABEL.sub("", line).strip(" ,;|")
                 break
@@ -317,26 +453,8 @@ def extract_signature(text: str, *, max_affiliation: int = 30) -> str | None:
                 return f"{name}　{candidate}"
         return name
 
-    for line in lines[:15]:
-        if line == name:
-            continue
-        cleaned = re.sub(r"[（(][^）)]*[）)]", "", line).strip(" ：:，,")
-        if re.search(r"\d", cleaned):
-            continue
-        if ("大学" in cleaned or "学院" in cleaned) and any(
-            key in cleaned for key in ("系", "学院", "专业")
-        ) and len(cleaned) <= max_affiliation:
-            return f"{name}　{cleaned}"
-    # 没有明确的院系行时，退一步用"XX大学/XX中心"这类单位名
-    for line in lines[:15]:
-        if line == name:
-            continue
-        cleaned = re.sub(r"[（(][^）)]*[）)]", "", line).strip(" ：:，,")
-        if re.search(r"\d", cleaned):
-            continue
-        if ("大学" in cleaned or "学院" in cleaned) and len(cleaned) <= max_affiliation:
-            return f"{name}　{cleaned}"
-    return name
+    school = _extract_school(lines, name, max_affiliation)
+    return f"{name}　{school}" if school else name
 
 
 def extract_docx_text(data: bytes) -> tuple[str, list[str]]:
@@ -362,31 +480,15 @@ def extract_docx_text(data: bytes) -> tuple[str, list[str]]:
 
 
 def redact_material(text: str) -> tuple[str, list[str]]:
-    """发给模型前去掉姓名行与联系方式。只处理文本，不保存原文。"""
-    lines: list[str] = []
-    removed = 0
-    for line_no, raw in enumerate(text.splitlines()):
-        line = raw.rstrip()
-        if _NAME_LABEL.match(line.strip()):
-            removed += 1
-            continue
-        if _CONTACT_LABEL.search(line):
-            line = _CONTACT_LABEL.sub("", line).strip(" ：:，,;|")
-            removed += 1
-        if not line.strip():
-            continue
-        if _looks_like_name(line.strip()):
-            removed += 1
-            continue
-        if line_no < 10 and _looks_like_latin_name(line.strip()):
-            removed += 1
-            continue
-        if _CONTACT.search(line):
-            line = _CONTACT.sub("", line)
-            removed += 1
-        lines.append(line)
-    warnings = [f"{removed} 处姓名/联系方式已移除"] if removed else []
-    return "\n".join(lines), warnings
+    """发给模型前去掉隐私信息；姓名、学校、性别、邮箱等申请材料保留。
+
+    规则统一由 ``guards.sensitive.redact_sensitive_text`` 提供，避免两处口径不一致。
+    """
+    from advisor_match.guards.sensitive import redact_sensitive_text
+
+    cleaned, hits = redact_sensitive_text(text)
+    warnings = [f"{len(hits)} 处隐私信息已移除"] if hits else []
+    return cleaned, warnings
 
 
 def upload_token(name: str, size: int, raw: bytes) -> str:
@@ -406,9 +508,11 @@ def decode_material(raw: bytes) -> str:
 
 __all__ = [
     "decode_material",
+    "extract_academic_info",
     "extract_docx_text",
     "extract_pdf_text",
     "extract_signature",
+    "is_academic_statement",
     "redact_material",
     "statements_from_text",
     "upload_token",

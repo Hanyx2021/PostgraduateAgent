@@ -3,7 +3,9 @@
 流程：脱敏 → 包成不可信数据块 → 模型输出 JSON → 逐条校验引文 → 编号。
 任何一条引文在原文里找不到就丢弃；模型整体失败时退回按行解析。
 
-隐私：姓名行与联系方式在发送前移除；本模块不落盘任何 prompt。
+隐私：身份证、电话、住址、医疗记录等与推研无关的信息在发送前移除；
+性别、籍贯、民族、政治面貌等人口属性不进入模型；姓名、邮箱、学分绩等用
+占位符替换后再发送，模型返回后在本地还原；本模块不落盘任何 prompt。
 """
 
 from __future__ import annotations
@@ -13,11 +15,18 @@ import re
 from dataclasses import dataclass, field
 
 from advisor_match.guards.injection import wrap_untrusted
+from advisor_match.guards.placeholders import build_vault, mask_model_text
 from advisor_match.guards.sensitive import redact_sensitive_text
 from advisor_match.ledger.build import quote_is_grounded
 from advisor_match.llm import prompts
 from advisor_match.llm.client import LLMClient
-from advisor_match.product.materials import redact_material, statements_from_text
+from advisor_match.product.materials import (
+    extract_academic_info,
+    extract_signature,
+    is_basic_info_line,
+    redact_material,
+    statements_from_text,
+)
 from advisor_match.schemas import LedgerRecord, SourceRef
 
 KINDS = {"education", "course_project", "paper", "internship", "skill", "award", "other"}
@@ -52,9 +61,16 @@ def extract_records(
     if sensitive_hits:
         warnings.append(f"{len(sensitive_hits)} 处敏感信息已移除")
 
+    signature = extract_signature(cleaned)
+    name = signature.split("　")[0].strip() if signature else None
+    vault = build_vault(cleaned, name=name)
+    model_text, placeholder_hits = mask_model_text(cleaned, vault)
+    if placeholder_hits:
+        warnings.append(f"{len(placeholder_hits)} 处身份/成绩信息已用占位符替换")
+
     user = prompts.EXTRACTION_USER.format(
         doc_id=doc_id,
-        content=wrap_untrusted(cleaned, source=doc_id),
+        content=wrap_untrusted(model_text, source=doc_id),
     )
     data = None
     for _ in range(2):
@@ -82,10 +98,12 @@ def extract_records(
         for item in raw_records[:max_records]:
             if not isinstance(item, dict):
                 continue
-            quote = str(item.get("quote", "")).strip()
-            statement = str(item.get("statement", "")).strip()
+            quote = vault.restore(str(item.get("quote", "")).strip())
+            statement = vault.restore(str(item.get("statement", "")).strip())
             if not quote or not statement or len(statement) > 300:
                 rejected += 1
+                continue
+            if is_basic_info_line(statement):
                 continue
             if not quote_is_grounded(quote, cleaned):
                 rejected += 1
@@ -133,6 +151,39 @@ def extract_records(
             for index, statement in enumerate(statements[:max_records], start=1)
         ]
         warnings.append("模型未给出可用条目，已退回按行解析")
+
+    # 邮件必须包含个人成绩；模型常按要求忽略教育背景，这里从本地原文补一条成绩记录。
+    academic = extract_academic_info(cleaned)
+    if academic is not None:
+        statement, quotes = academic
+        # 只看各记录的 statement：如果模型把成绩只放在 quote 里、没写进陈述，
+        # 邮件模板/模型仍然看不到成绩，所以仍要补一条专门的成绩记录。
+        existing_statements = "\n".join(record.statement for record in records)
+        missing_metrics = [
+            metric
+            for metric in statement.split("，")
+            if metric and metric not in existing_statements
+        ]
+        if missing_metrics:
+            academic_record = LedgerRecord(
+                id="L-0000",
+                kind="education",
+                statement="，".join(missing_metrics)[:300],
+                evidence=[
+                    SourceRef(doc_id=doc_id, locator="教育背景 / 成绩", quote=quote)
+                    for quote in quotes
+                ],
+            )
+            # 和教育背景记录排在一起，而不是丢到台账最后一条。
+            education_positions = [
+                index for index, record in enumerate(records) if record.kind == "education"
+            ]
+            insert_at = education_positions[-1] + 1 if education_positions else 0
+            records.insert(insert_at, academic_record)
+            records = [
+                record.model_copy(update={"id": f"L-{index:04d}"})
+                for index, record in enumerate(records, start=1)
+            ]
 
     return ExtractionResult(records=records, directions=directions, warnings=warnings)
 

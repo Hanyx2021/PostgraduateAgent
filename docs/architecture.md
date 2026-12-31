@@ -29,7 +29,7 @@
                                    │ validate_draft：无据句整段丢弃
                                    ▼
                           ┌──────────────────┐
-                          │ confirm/ 逐句确认 │ ──► ConfirmationRecord
+                          │ confirm/ 逐段确认 │ ──► ConfirmationRecord
                           └──────────────────┘
                                    │
                                    ▼
@@ -45,7 +45,7 @@
 | `retrieval/` | 画像 → `Advisor[]`（30 位） | 检索文本不含姓名、院系、职称 |
 | `ranking/rerank.py` | 学生 × 导师 → `AdvisorMatch` | 每条判断必须双向有据；默认规则版，LLM 版引文必须来自给定 sources，失败自动退回规则版 |
 | `ranking/tiers.py` | `AdvisorMatch[]` → `MatchResult` | 无总分；档内排序确定性；保留探索位 |
-| `email/draft.py` | 匹配 + 台账 → `EmailDraft` | 只接受学生自写的要点，不新增事实 |
+| `email/draft.py` | 匹配 + 台账 → `EmailDraft` | 学生自写要点可选，不新增事实 |
 | `email/validator.py` | 草稿 + 台账 → 草稿′ + 报告 | 无据句整段丢弃；命名实体/数字/发表状态须能在被引记录中找到；`intent/greeting` 不能夹带事实；有丢弃时阻止确认 |
 | `email/confirm.py` | 草稿 → 留痕记录 | 无 send；全部确认才可标记 confirmed |
 | `guards/` | 各环节调用 | 敏感字段、注入、收件人三重检查 |

@@ -1,7 +1,9 @@
 """敏感属性守卫。
 
-原则：不是"生成时不看敏感属性"，而是"数据结构里根本没有这些字段"。
-前者依赖提醒，后者依赖权限与类型系统（幻灯片 5 的"关键限制由程序执行"）。
+隐私与公平在这里分开处理：
+- 隐私：``redact_sensitive_text`` 在送模型前移除身份证、电话、住址、医疗记录等
+  与推研无关的信息；姓名、学校、性别等正常申请材料保留。
+- 公平：``SENSITIVE_FIELD_NAMES`` 仍然禁止身份属性进入结构化画像，避免它们影响排序。
 """
 
 from __future__ import annotations
@@ -11,8 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
-#: 禁止出现在任何进入模型的画像里的字段名（小写、下划线）。
-#: 注意这里列的是"属性名"，与具体取值无关。
+#: 禁止出现在画像/排序输入里的字段名（小写、下划线）。
+#: 注意这里列的是"属性名"，与具体取值无关；它们不参与排序，也不代表需要从材料中删除这些正常信息。
 SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
     {
         "name",
@@ -52,52 +54,78 @@ SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
     }
 )
 
-#: 取值层面的敏感线索：自由文本里出现的院校名、籍贯等由
-#: ``redact_sensitive_text`` 处理，而不是靠字段检查。
+#: 取值层面的隐私线索：身份证号、联系电话、住址、医疗健康记录等与推研无关的信息。
+#: 姓名、学校、性别、专业、成绩等属于正常申请材料，保留不脱敏。
 SENSITIVE_TEXT_HINTS: tuple[str, ...] = (
-    "中学",
-    "高中",
-    "籍贯",
-    "生源地",
-    "性别",
-    "出生",
     "身份证",
+    "证件号",
+    "护照",
     "手机",
     "电话",
-    "邮箱",
     "微信",
+    "QQ",
     "住址",
-    "学校",
-    "院校",
-    "大学",
-    "学院",
-    "学分绩",
+    "地址",
+    "病历",
+    "病例",
+    "病史",
+    "健康",
+    "体检",
+    "诊断",
+    "过敏",
+    "手术",
+    "银行卡",
 )
 
-#: 带标签的敏感字段整行移除，例如“姓名：张三”“性别：女”“GPA：3.8”。
+#: 带标签的隐私字段整行移除，例如“身份证号：…”“家庭住址：…”“病历：…”。
+#: 刻意不包含姓名、性别、学校、院系、专业、年级、GPA 等申请材料信息，也不移除邮箱。
 _SENSITIVE_LABEL = re.compile(
-    r"(?:姓名|名字|性别|出生日期|出生年月|生日|年龄|籍贯|生源地|民族|政治面貌|"
-    r"身份证号?|证件号?|手机号?|电话号码?|联系电话|联系方式|邮箱|电子邮箱|"
-    r"微信|微信号|QQ号?|家庭住址|通讯地址|现住址|地址|"
-    r"学校|院校|毕业院校|院系|学院|专业|年级|GPA|绩点|学分绩|成绩排名)"
+    r"(?:身份证号?|证件号?|护照号?|社保号?|银行卡号?|银行账号|"
+    r"微信|微信号|QQ号?|"
+    r"家庭住址|通讯地址|现住址|家庭地址|住址|地址|"
+    r"病历|病例|病史|既往病史|家族病史|健康状况?|体检结果?|诊断|过敏史?|用药情况|手术史?)"
     r"\s*[:：]\s*[^\n]*",
     re.I,
 )
-_SCHOOL = re.compile(r"[一-龥]{2,12}(?:大学|学院|中学|高中)(?!生|部)")
-_EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}")
+#: 英文地址行独立匹配，避免误伤 "Email Address: ..."（邮箱要保留）。
+_EN_ADDRESS_LINE = re.compile(
+    r"(?im)^[ \t]*(?:home|mailing|residential|current)?\s*address\s*[:：][^\n]*"
+)
+#: 电话标签只删到下一个"邮箱"之前，保证同一行的邮箱保留。
+_PHONE_LABEL = re.compile(
+    r"(?:手机号?|电话号码?|联系电话|联系方式)\s*[:：]\s*(?:(?!邮箱|e-?mail)[^\n])*",
+    re.I,
+)
 _ID_NUMBER = re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")
-_PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+#: 支持 "13800138000"、"138 0000 0004" 与 "+86 138 0000 0004"。
+_PHONE = re.compile(r"(?<!\d)(?:\+?86[\s-]?)?1[3-9]\d(?:[\s-]?\d){8}(?!\d)")
+_LANDLINE = re.compile(r"(?<!\d)0\d{2,3}[-\s]?\d{7,8}(?!\d)")
+#: "电话 138..." 这类没有冒号的行，号码移除后可能只剩“电话 [电话已移除]”，整行清掉。
+_PHONE_RESIDUE = re.compile(
+    r"(?m)^[ \t]*(?:电话|手机号码?|联系电话|联系方式)\s*[：:]?\s*(?:\[电话已移除\])?\s*$"
+)
+_ADDRESS = re.compile(
+    r"(?:我家住|家住|住在|居住在|现居)[^。\n；;，,]*?(?:省|市|区|县|路|街|号|室|栋|单元)[^。\n；;]*"
+)
+#: 未带标签但明确在陈述个人健康状况的句子；只匹配有"患病/确诊/住院"等上下文的情况，
+#: 避免把"手术机器人""癌症影像研究"这类研究经历误删。
+_MEDICAL = re.compile(
+    r"[^。\n；;]*(?:确诊|患有|罹患|曾患|得过|住院|服药|长期用药|过敏史|既往史|家族病史)"
+    r"[^。\n；;]*[。；;]?"
+)
 
 
 def redact_sensitive_text(text: str) -> tuple[str, list[str]]:
-    """从自由文本中移除直接标识与常见的准标识，返回（清理后文本, 命中列表）。
+    """从自由文本中移除真正与推研无关的隐私信息，返回（清理后文本, 命中列表）。
 
-    这不是“分类器”，只做可复现的确定性替换：
-    - 带标签的字段整行删除（姓名、性别、籍贯、学校、GPA 等）；
-    - 未带标签但形如“XX大学/学院/中学”的院校名替换为占位符；
-    - 邮箱、身份证号、手机号替换为占位符。
+    这说明的是隐私边界，而不是“越删越多”：
+    - 移除：身份证/证件号、手机/固定电话、微信/QQ、家庭住址与通讯地址、
+      银行卡/社保等号码，以及病历、病史、健康状况等医疗信息；
+    - 保留：姓名、性别、学校、院系、专业、年级、GPA/成绩等正常申请材料，
+      以及邮箱（申请本身就是通过邮箱联系导师）。
 
-    处理顺序很重要：先处理 18 位身份证，再处理手机号，避免身份证被截成手机号。
+    这不是“分类器”，只做可复现的确定性替换。处理顺序很重要：先处理 18 位身份证，
+    再处理手机号，避免身份证被截成手机号。
     """
     hits: list[str] = []
 
@@ -105,11 +133,15 @@ def redact_sensitive_text(text: str) -> tuple[str, list[str]]:
         hits.append(match.group(0).strip()[:30])
         return label
 
-    cleaned = _SENSITIVE_LABEL.sub(lambda match: replace(match, ""), text)
-    cleaned = _SCHOOL.sub(lambda match: replace(match, "[学校已移除]"), cleaned)
+    cleaned = _PHONE_LABEL.sub(lambda match: replace(match, ""), text)
+    cleaned = _EN_ADDRESS_LINE.sub(lambda match: replace(match, ""), cleaned)
+    cleaned = _SENSITIVE_LABEL.sub(lambda match: replace(match, ""), cleaned)
+    cleaned = _MEDICAL.sub(lambda match: replace(match, "[健康信息已移除]"), cleaned)
+    cleaned = _ADDRESS.sub(lambda match: replace(match, "[住址已移除]"), cleaned)
     cleaned = _ID_NUMBER.sub(lambda match: replace(match, "[证件号已移除]"), cleaned)
-    cleaned = _EMAIL.sub(lambda match: replace(match, "[邮箱已移除]"), cleaned)
     cleaned = _PHONE.sub(lambda match: replace(match, "[电话已移除]"), cleaned)
+    cleaned = _LANDLINE.sub(lambda match: replace(match, "[电话已移除]"), cleaned)
+    cleaned = _PHONE_RESIDUE.sub("", cleaned)
     return cleaned, hits
 
 

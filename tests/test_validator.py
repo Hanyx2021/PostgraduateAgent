@@ -196,6 +196,172 @@ def test_placeholder_is_not_a_fact_sentence() -> None:
     assert report.dropped
 
 
+def test_partial_refs_expand_across_related_ledger_records() -> None:
+    ledger = {
+        "L-0001": LedgerRecord(
+            id="L-0001",
+            kind="internship",
+            statement="面壁智能基础模型组算法研发实习生",
+            evidence=[SourceRef(doc_id="resume", locator="p1", quote="面壁智能 基础模型组 算法研发实习生")],
+        ),
+        "L-0002": LedgerRecord(
+            id="L-0002",
+            kind="other",
+            statement="参与 MiniCPM-SALA 工具调用数据集构建并在技术报告中署名",
+            evidence=[SourceRef(doc_id="resume", locator="p2", quote="参与 MiniCPM-SALA 工具调用数据集构建")],
+        ),
+    }
+    draft, report = validate_draft(
+        sentence_draft(
+            "我在面壁智能实习期间，参与 MiniCPM-SALA 工具调用数据集构建。",
+            ["L-0002"],
+        ),
+        ledger,
+    )
+    sentence = draft.paragraphs[0].sentences[0]
+    assert report.dropped == []
+    assert sentence.ledger_refs == ["L-0002", "L-0001"]
+
+
+def test_academic_synonym_sentence_is_supported() -> None:
+    ledger = {
+        "L-0002": LedgerRecord(
+            id="L-0002",
+            kind="education",
+            statement="GPA 4.0/4.0，年级排名 1/197",
+            evidence=[
+                SourceRef(
+                    doc_id="resume",
+                    locator="p1",
+                    quote="GPA 4.0/4.0　　年级排名 1/197　　数理及程序设计类课程均获满绩",
+                )
+            ],
+        )
+    }
+    draft, report = validate_draft(
+        sentence_draft(
+            "我的学分绩为 GPA 4.0/4.0（年级排名 1/197），数理及程序设计类课程均获满绩。",
+            ["L-0002"],
+        ),
+        ledger,
+    )
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "GPA 4.0/4.0" in text
+    assert report.dropped == []
+
+
+def test_connective_words_and_morphological_variants_are_allowed() -> None:
+    ledger = {
+        "L-0001": LedgerRecord(
+            id="L-0001",
+            kind="education",
+            statement="清华大学计算机科学与技术系本科，预计2028年毕业",
+            evidence=[SourceRef(doc_id="resume", locator="p1", quote="清华大学 计算机科学与技术系 本科 预计 2028 年毕业")],
+        )
+    }
+    draft, report = validate_draft(
+        sentence_draft("此外，我是清华大学计算机科学与技术系本科生，预计2028年毕业。", ["L-0001"]),
+        ledger,
+    )
+    assert report.dropped == []
+    assert "本科生" in draft.paragraphs[0].sentences[0].text
+
+
+def test_swapped_number_is_dropped() -> None:
+    ledger = {
+        "L-0002": LedgerRecord(
+            id="L-0002",
+            kind="other",
+            statement="EqC 平均成功率为 91.7%，G0.5 基线为 63.3%。",
+            evidence=[
+                SourceRef(
+                    doc_id="resume",
+                    locator="p1",
+                    quote="EqC 平均成功率为 91.7%，G0.5 基线为 63.3%。",
+                )
+            ],
+        )
+    }
+    draft, report = validate_draft(
+        sentence_draft("EqC 平均成功率为 63.3%。", ["L-0002"]), ledger
+    )
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert report.dropped
+    assert "63.3" not in text
+
+    kept_draft, kept_report = validate_draft(
+        sentence_draft("EqC 平均成功率为 91.7%。", ["L-0002"]), ledger
+    )
+    kept_text = "".join(s.text for p in kept_draft.paragraphs for s in p.sentences)
+    assert kept_report.dropped == []
+    assert "91.7" in kept_text
+
+
+def test_negated_claim_is_dropped() -> None:
+    ledger = {
+        "L-0002": LedgerRecord(
+            id="L-0002",
+            kind="award",
+            statement="获国家奖学金",
+            evidence=[SourceRef(doc_id="resume", locator="p1", quote="获国家奖学金")],
+        )
+    }
+    _, report = validate_draft(
+        sentence_draft("我没有获得国家奖学金。", ["L-0002"]), ledger
+    )
+    assert report.dropped
+
+
+def test_entity_mismatch_is_dropped() -> None:
+    ledger = {
+        "L-0002": LedgerRecord(
+            id="L-0002",
+            kind="other",
+            statement="参与 MiniCPM-SALA 工具调用数据集构建",
+            evidence=[SourceRef(doc_id="resume", locator="p1", quote="参与 MiniCPM-SALA 工具调用数据集构建")],
+        )
+    }
+    _, report = validate_draft(
+        sentence_draft("我参与了 MiniCPM-2B 工具调用数据集构建。", ["L-0002"]), ledger
+    )
+    assert report.dropped
+
+
+def test_author_role_upgrade_is_dropped() -> None:
+    ledger = paper_ledger("accepted", "EqC 论文录用，共同第一作者")
+    _, report = validate_draft(
+        sentence_draft("EqC 论文录用，我是第一作者。", ["L-0002"]), ledger
+    )
+    assert report.dropped
+
+
+def test_other_kind_publication_record_keeps_status() -> None:
+    ledger = {
+        "L-0002": LedgerRecord(
+            id="L-0002",
+            kind="other",
+            statement="以二作身份在 CHI 2025 发表《Haptic Cues for Wearable Navigation》",
+            evidence=[
+                SourceRef(
+                    doc_id="resume",
+                    locator="p1",
+                    quote="以二作身份在 CHI 2025 发表《Haptic Cues for Wearable Navigation》",
+                )
+            ],
+        )
+    }
+    draft, report = validate_draft(
+        sentence_draft(
+            "以二作身份在 CHI 2025 发表《Haptic Cues for Wearable Navigation》。",
+            ["L-0002"],
+        ),
+        ledger,
+    )
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "CHI 2025" in text
+    assert report.dropped == []
+
+
 def test_empty_paragraph_is_replaced_with_prompt() -> None:
     contact = AdvisorContact(display_name="李老师", email="li@example.edu.cn")
     draft = EmailDraft(

@@ -131,6 +131,58 @@ def test_validator_keeps_whole_template_draft() -> None:
     assert report.kept
 
 
+def test_render_plain_text_restores_local_placeholders() -> None:
+    from advisor_match.email.draft import render_plain_text
+    from advisor_match.guards.placeholders import PlaceholderVault
+
+    draft = build_draft(
+        make_match(), make_contact(), make_ledger(), student_signature="张三"
+    )
+    draft.paragraphs[1].sentences.append(
+        draft.paragraphs[1].sentences[0].model_copy(update={"text": "我的邮箱是[邮箱]。"})
+    )
+    vault = PlaceholderVault({"[邮箱]": "zhangsan@example.com"})
+    rendered = render_plain_text(draft, make_ledger(), vault=vault)
+    assert "zhangsan@example.com" in rendered
+    assert "[邮箱]" not in rendered
+
+
+def test_academic_sentence_placed_at_start_of_fit() -> None:
+    from advisor_match.email.draft import ensure_academic
+
+    ledger = make_ledger()
+    ledger["L-0003"] = LedgerRecord(
+        id="L-0003",
+        kind="education",
+        statement="GPA：3.93，年级排名：22/178（前15%）",
+        evidence=[SourceRef(doc_id="resume", locator="p.1", quote="GPA：3.93 年级排名：22/178（前15%）")],
+    )
+    draft = ensure_academic(
+        validate_draft(build_draft(make_match(), make_contact(), ledger), ledger)[0],
+        ledger,
+    )
+    fit = next(paragraph for paragraph in draft.paragraphs if paragraph.role == "fit")
+    assert fit.sentences[0].text.startswith("我本科期间 GPA 为 3.93")
+    assert "年级排名为 22/178" in fit.sentences[0].text
+
+
+def test_template_always_includes_academic_record() -> None:
+    ledger = make_ledger()
+    ledger["L-0003"] = LedgerRecord(
+        id="L-0003",
+        kind="education",
+        statement="GPA 4.0/4.0，年级排名 1/197",
+        evidence=[SourceRef(doc_id="resume", locator="p.1", quote="GPA 4.0/4.0 年级排名 1/197")],
+    )
+    draft, report = validate_draft(
+        build_draft(make_match(), make_contact(), ledger), ledger
+    )
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "我本科期间 GPA 为 4.0/4.0" in text
+    assert "年级排名为 1/197" in text
+    assert report.dropped == []
+
+
 def test_draft_starts_in_draft_state() -> None:
     draft = build_draft(make_match(), make_contact(), make_ledger())
     assert isinstance(draft, EmailDraft)

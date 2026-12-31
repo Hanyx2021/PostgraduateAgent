@@ -14,10 +14,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from advisor_match.email.draft import build_draft
+from advisor_match.email.draft import build_draft, ensure_academic
 from advisor_match.email.validator import validate_draft
 from advisor_match.guards.recipient import RecipientIssue, check_recipient
 from advisor_match.config import settings
+from advisor_match.guards.placeholders import PlaceholderVault, build_vault
 from advisor_match.guards.sensitive import assert_no_sensitive_fields
 from advisor_match.ingest.advisors import load_advisors
 from advisor_match.llm.client import LLMClient
@@ -63,6 +64,19 @@ class RecipientMismatch(ValueError):
         super().__init__("；".join(issue.message for issue in issues))
 
 
+def _vault_from_profile(profile: StudentProfile) -> PlaceholderVault:
+    """没有界面会话时，从台账文本兜底收集邮箱、学分绩等占位内容。"""
+    text = "\n".join(
+        [record.statement for record in profile.ledger]
+        + [
+            evidence.quote
+            for record in profile.ledger
+            for evidence in record.evidence
+        ]
+    )
+    return build_vault(text)
+
+
 def run_matching(
     profile: StudentProfile,
     index: AdvisorIndex,
@@ -72,12 +86,15 @@ def run_matching(
     llm: LLMClient | None = None,
     llm_rerank_top: int | None = None,
     rerank_mode: str = "llm",
+    vault: PlaceholderVault | None = None,
 ) -> tuple[MatchResult, list[StageLog]]:
     """执行第 2–4 步。入口处强制检查画像不含敏感字段。
 
     ``advisor_source_text`` 可选，键为导师姓名；缺省时使用导师自带的 sources。
+    ``vault`` 是本地占位符映射；缺省时从台账兜底构建。
     """
     assert_no_sensitive_fields(profile)
+    vault = vault or _vault_from_profile(profile)
 
     candidates = recall(profile, index)
     logs = [StageLog("recall", len(index.advisors), len(candidates))]
@@ -94,6 +111,7 @@ def run_matching(
             embedding=embedding,
             llm=llm if use_llm else None,
             rerank_mode=rerank_mode,
+            vault=vault,
         )
 
     if llm is not None and top > 0 and candidates:
@@ -140,14 +158,19 @@ def run_email(
     student_points: list[str] | None = None,
     student_signature: str | None = None,
     llm: LLMClient | None = None,
+    vault: PlaceholderVault | None = None,
 ) -> EmailResult:
     """执行第 5 步的前半段：生成 + 校验草稿。不确认、不发送。
 
     顺序固定：先生成，再删无据句，最后核对收件人。收件人不一致时抛异常，
     因为"点一下复制"之后就没有第二次拦截机会了。
     """
-    if not student_points or not any(point.strip() for point in student_points):
-        raise ValueError("草稿必须包含学生自写主张；请先写下至少一句你自己的话")
+    if vault is None:
+        text = "\n".join(
+            [record.statement for record in ledger.values()]
+            + [evidence.quote for record in ledger.values() for evidence in record.evidence]
+        )
+        vault = build_vault(text)
     draft = build_draft(
         match,
         contact,
@@ -155,8 +178,30 @@ def run_email(
         student_voice_samples=student_points,
         student_signature=student_signature,
         llm=llm,
+        vault=vault,
     )
     draft, report = validate_draft(draft, ledger)
+    if not any(sentence.kind == "fact" for paragraph in draft.paragraphs for sentence in paragraph.sentences):
+        # 模型草稿的事实句全部被校验丢弃时，退回有具体台账内容的模板，避免空泛邮件。
+        fallback = build_draft(
+            match,
+            contact,
+            ledger,
+            student_voice_samples=student_points,
+            student_signature=student_signature,
+            llm=None,
+            vault=vault,
+        )
+        fallback, fallback_report = validate_draft(fallback, ledger)
+        if any(
+            sentence.kind == "fact"
+            for paragraph in fallback.paragraphs
+            for sentence in paragraph.sentences
+        ):
+            fallback_report.dropped = [*report.dropped, *fallback_report.dropped]
+            draft, report = fallback, fallback_report
+    # 校验后再兜底一次：模型写了成绩但句子被校验丢弃时，用台账原句补回。
+    draft = ensure_academic(draft, ledger)
     issues = check_recipient(
         draft,
         contact,

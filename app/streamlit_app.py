@@ -1,4 +1,4 @@
-"""Streamlit 界面：真实导师数据 → 匹配 → 草稿 → 逐句确认。
+"""Streamlit 界面：真实导师数据 → 匹配 → 草稿 → 逐段确认。
 
 界面只做三件事：展示依据、让学生做决定、生成可粘贴的纯文本。
 这里**没有发送按钮**——不是遗漏，是设计。
@@ -24,8 +24,12 @@ from advisor_match.email.confirm import (
 )
 from advisor_match.email.draft import render_plain_text
 from advisor_match.email.validator import audit_refs, sentence_origin, validate_draft
+from advisor_match.guards.placeholders import (
+    PlaceholderVault,
+    build_vault,
+    mask_model_text,
+)
 from advisor_match.guards.recipient import check_recipient
-from advisor_match.guards.sensitive import redact_sensitive_text
 from advisor_match.ingest.advisors import load_advisors
 from advisor_match.llm.client import get_client
 from advisor_match.pipeline import EmailResult, RecipientMismatch, run_email, run_matching
@@ -34,9 +38,11 @@ from advisor_match.product.extraction import extract_records
 from advisor_match.product.materials import (
     MAX_CHARS,
     decode_material,
+    extract_academic_info,
     extract_docx_text,
     extract_pdf_text,
     extract_signature,
+    is_academic_statement,
     redact_material,
     statements_from_text,
     upload_token,
@@ -101,6 +107,15 @@ USE_LLM_RERANK = USE_LLM
 CONFIRMATION_LOG = Path(
     os.getenv("AM_CONFIRMATIONS_PATH", "data/processed/confirmations.jsonl")
 )
+
+
+def session_vault() -> PlaceholderVault | None:
+    """当前材料的本地占位符映射；纯手写材料时从陈述里兜底收集。"""
+    data = st.session_state.get("placeholder_vault")
+    if data is not None:
+        return PlaceholderVault.from_dict(data)
+    statements_text = str(st.session_state.get("statements", "") or "")
+    return build_vault(statements_text) if statements_text.strip() else None
 
 
 def render_advisor_meta(advisor) -> None:
@@ -193,9 +208,11 @@ def build_profile(
     ledger: dict[str, LedgerRecord] = {}
     for index, statement in enumerate(statements, start=1):
         record_id = f"L-{index:04d}"
+        # 成绩/排名单独归为 education：邮件会写，但不参与匹配排序。
+        kind = "education" if is_academic_statement(statement) else "other"
         ledger[record_id] = LedgerRecord(
             id=record_id,
-            kind="other",
+            kind=kind,
             statement=statement,
             evidence=[SourceRef(doc_id="student-input", locator="手动填写", quote=statement)],
         )
@@ -232,20 +249,23 @@ def process_upload(
         else:
             text = decode_material(raw)
 
-        # 展示脱敏结果：用与模型入口相同的顺序（先去姓名/联系方式，再去标签/院校等）。
+        # 本地保留真实材料用于署名与最终文本；展示给模型的内容用占位符并移除人口属性。
         material_clean, material_warnings = redact_material(text)
-        preview_text, sensitive_hits = redact_sensitive_text(material_clean)
+        suggested_signature = extract_signature(text)
+        name = suggested_signature.split("　")[0].strip() if suggested_signature else None
+        vault = build_vault(material_clean, name=name)
+        preview_text, sensitive_hits = mask_model_text(material_clean, vault)
+        st.session_state["placeholder_vault"] = vault.to_dict()
         st.session_state["privacy_preview"] = preview_text[:3000]
         privacy_parts = [*material_warnings]
         if sensitive_hits:
-            privacy_parts.append(f"{len(sensitive_hits)} 处带标签/院校信息已移除")
+            privacy_parts.append(f"{len(sensitive_hits)} 处身份/成绩信息已替换或移除")
         st.session_state["privacy_summary"] = (
             "脱敏检查：" + "；".join(privacy_parts)
             if privacy_parts
-            else "脱敏检查：未发现可识别的敏感字段；无标签自由文本仍可能漏检。"
+            else "脱敏检查：未发现可识别的隐私信息；无标签自由文本仍可能漏检。"
         )
 
-        suggested_signature = extract_signature(text)
         st.session_state["suggested_signature"] = suggested_signature
         new_targets: str | None = None
         targets_before: str | None = None
@@ -279,8 +299,12 @@ def process_upload(
                     st.session_state["targets_autofilled"] = suggested
                     st.session_state["targets_note"] = "已根据材料自动填写目标方向，可以直接修改。"
         else:
-            # 无模型路径也使用脱敏后的文本，避免姓名/性别/学校等进入本地台账。
-            parsed, warnings = statements_from_text(preview_text)
+            # 无模型路径在本地解析：使用隐私脱敏后的真实文本，成果台账存本地原值。
+            parsed, warnings = statements_from_text(material_clean)
+            academic = extract_academic_info(material_clean)
+            if academic is not None and academic[0] not in parsed:
+                # 成绩与教育背景放一起，放在台账最前面，而不是最后一条。
+                parsed.insert(0, academic[0])
             summary = f"按行解析：{len(parsed)} 条陈述"
             st.session_state.pop("uploaded_records", None)
             st.session_state.pop("uploaded_snapshot", None)
@@ -295,6 +319,7 @@ def process_upload(
         st.session_state.pop("uploaded_snapshot", None)
         st.session_state.pop("privacy_summary", None)
         st.session_state.pop("privacy_preview", None)
+        st.session_state.pop("placeholder_vault", None)
     else:
         st.session_state["upload_failed"] = None
         # statements / targets 是控件 key，等下一次运行、控件创建前再写入。
@@ -340,13 +365,15 @@ def process_upload(
 with st.sidebar:
     st.subheader("你的材料")
     st.info(
-        "**提示：** 上传前请尽量减少敏感信息：身份证号、家庭住址、成绩排名等与匹配无关的内容。"
-        "如材料中必须出现姓名、学校、籍贯，建议写成“姓名：……”“学校：……”"
-        "这样的“标签：值”形式，便于系统在调用模型前自动移除。"
-        "无标签的自由文本仍可能漏检，请在匹配前自行检查。"
+        "**提示：** 上传前请尽量减少与推研无关的隐私信息：身份证号、电话、微信、"
+        "家庭住址、病历/健康状况等。姓名、学校、邮箱、专业与成绩属于正常申请材料，会在本地保留；"
+        "调用模型前，姓名/邮箱/学分绩会替换为「[姓名]」「[邮箱]」「[学分绩]」占位符，"
+        "性别、籍贯、民族、政治面貌等人口属性不发送给模型，最终文本再还原真实信息。"
+        "如材料中必须出现隐私信息，建议写成“身份证号：……”“家庭住址：……”"
+        "这样的“标签：值”形式，便于系统自动移除；无标签的自由文本仍可能漏检，请在匹配前自行检查。"
     )
     st.checkbox(
-        "我已阅读并确认材料中不含不必要的敏感信息",
+        "我已阅读并确认材料中不含不必要的隐私信息",
         key="privacy_ack",
     )
     # 上传控件不置灰：解析期间要保留它的文件状态，其余控件全部禁用。
@@ -519,6 +546,7 @@ if start:
                 index,
                 llm=get_client() if USE_LLM_RERANK else None,
                 rerank_mode="hybrid",
+                vault=session_vault(),
             )
         matched_count = len(result.core) + len(result.adjacent) + len(result.needs_support)
         extra = f"，另有 {len(result.recall_only)} 位仅方向相关" if result.recall_only else ""
@@ -663,21 +691,19 @@ if section == "③ 邮件草稿":
                 "署名（只用于生成草稿，不保存）",
                 placeholder="张三　计算机系 2023 级",
                 key="signature",
-                help="从简历自动填写姓名与院系，可直接修改。",
+                help="从简历自动填写姓名与学校/院系，可直接修改。",
             )
             if suggested:
-                st.caption("署名已根据简历自动填写，可直接修改。")
+                st.caption("署名已根据简历自动填写姓名与学校/院系，可直接修改。")
             points_text = st.text_area(
-                "你自己的想法（必填，每行一句；只保留能对上台账的句子）",
+                "你自己的想法（可选，每行一句；只保留能对上台账的句子）",
                 height=90,
                 key="points",
             )
             generate = st.button("生成草稿", key="generate_draft")
 
             if generate:
-                if not points_text.strip():
-                    st.error("请先在「你自己的想法」里写至少一句主张，系统只基于你的材料修改表达。")
-                elif not advisor.email:
+                if not advisor.email:
                     st.error("该导师邮箱未收录，无法确定收件人。")
                 else:
                     try:
@@ -727,6 +753,7 @@ if section == "③ 邮件草稿":
                             ],
                             student_signature=pending["signature"],
                             llm=get_client() if USE_LLM else None,
+                            vault=session_vault(),
                         )
                 except RecipientMismatch as error:
                     st.session_state["draft_error"] = f"收件人核对未通过：{error}"
@@ -773,8 +800,23 @@ if section == "③ 邮件草稿":
 
                 revision = entry["revision"]
                 generation = entry.get("generation", 0)
+                role_labels = {
+                    "greeting": "开头：问候与来意",
+                    "fit": "个人情况与契合点",
+                    "gap": "差距与补充",
+                    "closing": "结尾：祝好与署名",
+                }
                 for paragraph in draft.paragraphs:
-                    st.markdown(f"**{paragraph.role}**")
+                    section = f"{name}-{generation}-{revision}-{paragraph.role}"
+                    head_text, head_check = st.columns([5, 1])
+                    with head_text:
+                        st.markdown(f"**{role_labels.get(paragraph.role, paragraph.role)}**")
+                    with head_check:
+                        st.checkbox(
+                            "已核对本段",
+                            key=f"ack-{section}",
+                            help="确认整段内容与材料和你的本意一致；每段勾选后才能完成确认。",
+                        )
                     for index, sentence in enumerate(paragraph.sentences):
                         sid = f"{name}-{generation}-{revision}-{paragraph.role}-{index}"
                         col_text, col_ops = st.columns([5, 1])
@@ -796,11 +838,6 @@ if section == "③ 邮件草稿":
                                 st.caption("非事实陈述（不绑定台账）")
                         with col_ops:
                             st.checkbox(
-                                "已核对",
-                                key=f"ack-{sid}",
-                                help="确认这句与材料和你的本意一致；逐句勾选后才能完成确认。",
-                            )
-                            st.checkbox(
                                 "删除",
                                 key=f"del-{sid}",
                                 help="勾选后点「完成确认」时移除这句。",
@@ -811,6 +848,7 @@ if section == "③ 邮件草稿":
                     edited = 0
                     all_acknowledged = True
                     for paragraph in draft.paragraphs:
+                        section = f"{name}-{generation}-{revision}-{paragraph.role}"
                         kept = []
                         for index, sentence in enumerate(paragraph.sentences):
                             sid = f"{name}-{generation}-{revision}-{paragraph.role}-{index}"
@@ -819,16 +857,16 @@ if section == "③ 邮件草稿":
                                 continue
                             if text != sentence.text:
                                 edited += 1
-                            if not st.session_state.get(f"ack-{sid}", False):
-                                all_acknowledged = False
                             kept.append(sentence.model_copy(update={"text": text}))
                         if kept:
+                            if not st.session_state.get(f"ack-{section}", False):
+                                all_acknowledged = False
                             new_paragraphs.append(paragraph.model_copy(update={"sentences": kept}))
 
                     if not new_paragraphs:
                         st.error("至少要保留一句。")
                     elif not all_acknowledged:
-                        st.error("请先逐句勾选「已核对」，确认每句都与材料和你的本意一致。")
+                        st.error("请先逐段勾选「已核对」，确认每段都与材料和你的本意一致。")
                     else:
                         updated = draft.model_copy(update={"paragraphs": new_paragraphs})
                         updated, report = validate_draft(updated, ledger)
@@ -877,21 +915,21 @@ if section == "③ 邮件草稿":
                         )
                     st.text_area(
                         "复制到你自己的邮件客户端（本应用不会发送）",
-                        value=render_plain_text(draft, ledger),
+                        value=render_plain_text(draft, ledger, vault=session_vault()),
                         height=320,
                     )
                 else:
                     st.info("确认内容与材料一致后，点击「完成确认」生成留痕与可粘贴文本。")
                     st.text_area(
                         "草稿预览",
-                        value=render_plain_text(draft, ledger),
+                        value=render_plain_text(draft, ledger, vault=session_vault()),
                         height=320,
                         disabled=True,
                     )
 
                 st.download_button(
                     "下载草稿（txt）",
-                    data=render_plain_text(draft, ledger),
+                    data=render_plain_text(draft, ledger, vault=session_vault()),
                     file_name=f"draft_{name}.txt",
                     mime="text/plain",
                     key=f"download_draft_{name}",

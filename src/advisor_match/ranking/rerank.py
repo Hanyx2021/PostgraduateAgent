@@ -18,7 +18,11 @@ import numpy as np
 
 from advisor_match.config import settings
 from advisor_match.guards.injection import wrap_untrusted
-from advisor_match.guards.sensitive import redact_sensitive_text
+from advisor_match.guards.placeholders import (
+    PlaceholderVault,
+    build_vault,
+    mask_model_text,
+)
 from advisor_match.ledger.build import quote_is_grounded
 from advisor_match.llm import prompts
 from advisor_match.llm.client import LLMClient
@@ -177,6 +181,7 @@ def _llm_points(
     ledger: dict[str, LedgerRecord],
     sources: dict[str, str],
     llm: LLMClient,
+    vault: PlaceholderVault,
 ) -> list[MatchPoint]:
     """让模型给判断，但引文必须来自给定 sources；不合规的判断直接丢弃。"""
     # 只给模型需要的信息：论文摘要既慢又贵，对方向判断帮助也有限。
@@ -198,7 +203,7 @@ def _llm_points(
         {
             "id": record.id,
             "kind": record.kind,
-            "statement": redact_sensitive_text(record.statement)[0],
+            "statement": mask_model_text(record.statement, vault)[0],
             "status": record.status,
         }
         for record in ledger.values()
@@ -260,7 +265,7 @@ def _llm_points(
             continue
         if not isinstance(quote, str) or not isinstance(dimension, str):
             continue
-        statement = statement.strip()
+        statement = vault.restore(statement.strip())
         quote = quote.strip()
         if dimension not in {"direction", "method", "experience", "resource"}:
             dimension = "direction"
@@ -304,6 +309,7 @@ def rerank_one(
     embedding: EmbeddingProvider | None = None,
     llm: LLMClient | None = None,
     rerank_mode: str = "llm",
+    vault: PlaceholderVault | None = None,
 ) -> AdvisorMatch | None:
     """对一位导师产出匹配结果；证据不足时返回 None（宁可少给，不可编造）。
 
@@ -312,6 +318,13 @@ def rerank_one(
     - ``llm``：模型判断替换规则判断，失败时退回规则版；
     - ``hybrid``：规则判断全部保留，模型只补充引文不同的判断。
     """
+    if vault is None:
+        vault = build_vault(
+            "\n".join(
+                [record.statement for record in profile.ledger]
+                + [evidence.quote for record in profile.ledger for evidence in record.evidence]
+            )
+        )
     sources = (
         dict(advisor_source_text)
         if advisor_source_text is not None
@@ -436,7 +449,7 @@ def rerank_one(
     if llm is None or rerank_mode == "rule":
         points = rule_points
     else:
-        llm_points = _llm_points(profile, advisor, ledger, sources, llm)
+        llm_points = _llm_points(profile, advisor, ledger, sources, llm, vault)
         if rerank_mode == "hybrid":
             points = _merge_points(rule_points, llm_points)
         else:

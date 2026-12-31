@@ -96,7 +96,7 @@ def run_matching_flow(
 
 
 def acknowledge_all(app: AppTest) -> None:
-    """逐句勾选「已核对」，满足确认门禁。"""
+    """逐段勾选「已核对本段」，满足确认门禁。"""
     for checkbox in list(app.checkbox):
         if checkbox.key and checkbox.key.startswith("ack-"):
             checkbox.check()
@@ -104,7 +104,7 @@ def acknowledge_all(app: AppTest) -> None:
 
 
 def set_student_points(app: AppTest) -> None:
-    """填写学生自写主张，满足“学生先自写”门禁。"""
+    """填写学生自写主张（可选，用于测试带自写要点的生成）。"""
     app.text_area(key="points").set_value("我完成过多模态检索增强生成的课程项目")
 
 
@@ -160,7 +160,7 @@ def test_confirmation_requires_each_sentence_acknowledged(advisors_file: Path) -
     app.button(key="confirm_draft").click().run()
 
     assert not app.exception
-    assert any("逐句勾选" in error.value for error in app.error)
+    assert any("逐段勾选" in error.value for error in app.error)
     log = Path(os.environ["AM_CONFIRMATIONS_PATH"])
     assert not log.exists() or not log.read_text(encoding="utf-8").strip()
 
@@ -291,7 +291,7 @@ def test_clear_draft_removes_only_that_advisor(advisors_file: Path) -> None:
     assert not any("已保存草稿" in caption.value for caption in app.caption)
 
 
-def test_generation_requires_student_points(advisors_file: Path) -> None:
+def test_generation_without_student_points(advisors_file: Path) -> None:
     app = run_matching_flow(AppTest.from_file(str(APP), default_timeout=30).run())
     goto(app, "③ 邮件草稿")
     app.selectbox(key="advisor_select").set_value("李老师").run()
@@ -299,7 +299,8 @@ def test_generation_requires_student_points(advisors_file: Path) -> None:
     app.button(key="generate_draft").click().run()
 
     assert not app.exception
-    assert any("你自己的想法" in error.value for error in app.error)
+    assert not app.error
+    assert any("推免自荐｜李老师" in item.value for item in app.markdown)
 
 
 def test_missing_email_blocks_draft(advisors_file: Path) -> None:
@@ -360,15 +361,16 @@ def test_uploaded_text_shows_redaction_summary(advisors_file: Path) -> None:
     assert any("脱敏检查" in caption for caption in captions)
 
     preview = app.session_state["privacy_preview"]
+    assert "[姓名]" in preview
     assert "张三" not in preview
+    assert "性别" not in preview
     assert "13800138000" not in preview
-    assert "示例大学" not in preview
+    assert "示例大学" in preview
     assert "完成信息检索方向的课程项目" in preview
+    assert app.session_state["placeholder_vault"]["[姓名]"] == "张三"
 
     statements = app.text_area(key="statements").value
-    assert "张三" not in statements
     assert "13800138000" not in statements
-    assert "示例大学" not in statements
     assert "完成信息检索方向的课程项目" in statements
 
 
