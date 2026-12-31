@@ -171,6 +171,28 @@ def test_academic_record_is_appended_from_local_text() -> None:
     assert academic[-1].evidence[0].quote
 
 
+def test_academic_record_not_duplicated_when_statement_already_has_gpa() -> None:
+    text = "王鹏杰\nGPA: 3.96/4.00\n完成课程项目\n"
+    llm = FakeLLM(
+        response(
+            [
+                {
+                    "kind": "education",
+                    "statement": "清华大学计算机科学与金融本科，GPA 3.96/4.00。",
+                    "status": None,
+                    "locator": "教育背景",
+                    "quote": "GPA: 3.96/4.00",
+                }
+            ]
+        )
+    )
+    result = extract_records(text, llm)
+
+    education = [record for record in result.records if record.kind == "education"]
+    assert len(education) == 1
+    assert education[0].statement.count("3.96") == 1
+
+
 def test_academic_record_is_placed_next_to_education() -> None:
     text = (
         "韩宇轩\n"

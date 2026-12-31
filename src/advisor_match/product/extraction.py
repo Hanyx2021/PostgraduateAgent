@@ -158,11 +158,16 @@ def extract_records(
         statement, quotes = academic
         # 只看各记录的 statement：如果模型把成绩只放在 quote 里、没写进陈述，
         # 邮件模板/模型仍然看不到成绩，所以仍要补一条专门的成绩记录。
-        existing_statements = "\n".join(record.statement for record in records)
+        # 比较时忽略空格与中英文冒号，避免“GPA 3.96/4.00”和“GPA：3.96/4.00”
+        # 被当成两条不同成绩而重复补录。
+        def _normalize(text: str) -> str:
+            return re.sub(r"[\s:：,，。]+", "", text).lower()
+
+        existing_norm = _normalize("\n".join(record.statement for record in records))
         missing_metrics = [
             metric
             for metric in statement.split("，")
-            if metric and metric not in existing_statements
+            if metric and _normalize(metric) not in existing_norm
         ]
         if missing_metrics:
             academic_record = LedgerRecord(

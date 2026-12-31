@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from advisor_match.email.draft import build_draft, ensure_academic
+from advisor_match.email.draft import apply_signature_name, build_draft, ensure_academic
 from advisor_match.email.validator import validate_draft
 from advisor_match.guards.recipient import RecipientIssue, check_recipient
 from advisor_match.config import settings
@@ -202,6 +202,8 @@ def run_email(
             draft, report = fallback, fallback_report
     # 校验后再兜底一次：模型写了成绩但句子被校验丢弃时，用台账原句补回。
     draft = ensure_academic(draft, ledger)
+    # 署名里手动改了姓名时，正文/主题中的原名统一替换成署名姓名。
+    draft = apply_signature_name(draft, student_signature, vault.values.get("[姓名]"))
     issues = check_recipient(
         draft,
         contact,

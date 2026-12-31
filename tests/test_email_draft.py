@@ -147,6 +147,30 @@ def test_render_plain_text_restores_local_placeholders() -> None:
     assert "[邮箱]" not in rendered
 
 
+def test_combined_education_and_gpa_statement_is_rewritten_naturally() -> None:
+    from advisor_match.email.draft import ensure_academic
+
+    ledger = make_ledger()
+    ledger["L-0003"] = LedgerRecord(
+        id="L-0003",
+        kind="education",
+        statement="清华大学计算机科学与金融本科，2024.8–2028.6（预计），GPA：3.96/4.00",
+        evidence=[
+            SourceRef(
+                doc_id="resume",
+                locator="EDUCATION",
+                quote="Tsinghua University B.S. in Computer Science and Finance; GPA: 3.96/4.00 Aug. 2024 – Jun. 2028 (Expected)",
+            )
+        ],
+    )
+    draft = ensure_academic(
+        validate_draft(build_draft(make_match(), make_contact(), ledger), ledger)[0],
+        ledger,
+    )
+    first = draft.paragraphs[1].sentences[0].text
+    assert first == "我本科就读于清华大学计算机科学与金融专业（2024.8–2028.6，预计毕业），GPA 为 3.96/4.00。"
+
+
 def test_academic_sentence_placed_at_start_of_fit() -> None:
     from advisor_match.email.draft import ensure_academic
 
@@ -181,6 +205,51 @@ def test_template_always_includes_academic_record() -> None:
     assert "我本科期间 GPA 为 4.0/4.0" in text
     assert "年级排名为 1/197" in text
     assert report.dropped == []
+
+
+def test_signature_name_replaces_original_name_in_body() -> None:
+    from advisor_match.email.draft import apply_signature_name
+
+    draft = build_draft(
+        make_match(),
+        make_contact(),
+        make_ledger(),
+        student_signature="王鹏杰　清华大学",
+    )
+    draft.subject = "推免自荐｜李老师｜PENGJIE WANG"
+    draft.paragraphs[0].sentences.append(
+        draft.paragraphs[0].sentences[0].model_copy(
+            update={"text": "我是 PENGJIE WANG，曾与 Pengjie Wang 合作。"}
+        )
+    )
+    apply_signature_name(draft, "王鹏杰　清华大学", "PENGJIE WANG")
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert "PENGJIE WANG" not in draft.subject
+    assert "PENGJIE WANG" not in text
+    assert "Pengjie Wang" not in text
+    assert text.count("王鹏杰") >= 2
+
+
+def test_duplicate_academic_records_only_mention_gpa_once() -> None:
+    from advisor_match.email.draft import ensure_academic
+
+    ledger = make_ledger()
+    ledger["L-0003"] = LedgerRecord(
+        id="L-0003",
+        kind="education",
+        statement="清华大学计算机科学与金融本科，GPA 3.96/4.00",
+        evidence=[SourceRef(doc_id="resume", locator="p.1", quote="GPA: 3.96/4.00")],
+    )
+    ledger["L-0004"] = LedgerRecord(
+        id="L-0004",
+        kind="education",
+        statement="GPA：3.96/4.00",
+        evidence=[SourceRef(doc_id="resume", locator="p.1", quote="GPA: 3.96/4.00")],
+    )
+    draft, _ = validate_draft(build_draft(make_match(), make_contact(), ledger), ledger)
+    draft = ensure_academic(draft, ledger)
+    text = "".join(s.text for p in draft.paragraphs for s in p.sentences)
+    assert text.count("3.96") == 1
 
 
 def test_draft_starts_in_draft_state() -> None:

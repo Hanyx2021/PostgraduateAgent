@@ -46,7 +46,7 @@ SIGNATURE_PLACEHOLDER = "（请在发送前填写您的姓名、院系与联系�
 
 #: 成绩类台账记录（GPA/学分绩/排名），模板与模型草稿都必须写出。
 _ACADEMIC_RECORD = re.compile(
-    r"(?:GPA|绩点|学分绩|平均分|成绩排名|年级排名|专业排名|排名)\s*[:：]?\s*\d",
+    r"(?:GPA|绩点|学分绩|平均分|成绩排名|年级排名|专业排名|排名)\s*(?:[:：]|为)?\s*\d",
     re.I,
 )
 
@@ -67,8 +67,37 @@ def _academic_sentence_text(statement: str) -> str:
         name = match.group(1)
         return f"{name} 为 " if name.isascii() else f"{name}为 "
 
-    text = statement.strip().rstrip("。")
-    text = re.sub(label + r"\s*[:：]\s*", with_wei, text, flags=re.I)
+    raw = statement.strip().rstrip("。")
+    # 教育记录 + 成绩写在同一句里时，组织成“我本科就读于……专业，GPA 为……”，
+    # 避免出现“我清华大学……本科”这种生硬拼接。
+    education = re.match(
+        r"^(?P<school>.+?)(?P<degree>本科|硕士|博士|研究生)\s*[，,]\s*(?P<rest>.+)$", raw
+    )
+    if education:
+        school = education.group("school").strip()
+        degree = education.group("degree")
+        rest = education.group("rest")
+        if not school.endswith(("专业", "系", "学院", "大学")):
+            school = f"{school}专业"
+        # 处理日期段：“2024.8–2028.6（预计）” → “（2024.8–2028.6，预计毕业）”
+        rest = re.sub(
+            r"(\d{4}\.\d{1,2}\s*[–\-—~至]+\s*\d{4}\.\d{1,2})（预计）",
+            r"（\1，预计毕业）",
+            rest,
+        )
+        # 处理中文日期段：“2024 年9 月-2028 年6 月（预计）”
+        rest = re.sub(
+            r"(\d{4}\s*年\s*\d{1,2}\s*月\s*[–\-—~至]+\s*\d{4}\s*年\s*\d{1,2}\s*月)（预计）",
+            r"（\1，预计毕业）",
+            rest,
+        )
+        rest = re.sub(label + r"\s*[:：]\s*", with_wei, rest, flags=re.I)
+        rest = re.sub(label + r"\s+(?=\d)", with_wei, rest, flags=re.I)
+        rest = re.sub(r"\s+", " ", rest).strip()
+        joiner = "" if rest.startswith(("（", "(")) else "，"
+        return _with_period(f"我{degree}就读于{school}{joiner}{rest}")
+
+    text = re.sub(label + r"\s*[:：]\s*", with_wei, raw, flags=re.I)
     text = re.sub(label + r"\s+(?=\d)", with_wei, text, flags=re.I)
     text = re.sub(r"\s+", " ", text).strip()
     if not text.startswith("我"):
@@ -77,6 +106,11 @@ def _academic_sentence_text(statement: str) -> str:
         else:
             text = f"我本科期间 {text}"
     return _with_period(text)
+
+
+def _plain_key(text: str) -> str:
+    """去掉空白/冒号/逗号/句号/“为”，用于判断两条成绩陈述是否重复。"""
+    return re.sub(r"[\s:：，,。为]+", "", text).lower()
 
 
 def ensure_academic(draft: EmailDraft, ledger: dict[str, LedgerRecord]) -> EmailDraft:
@@ -125,11 +159,27 @@ def ensure_academic(draft: EmailDraft, ledger: dict[str, LedgerRecord]) -> Email
             rest.append(sentence)
     ordered.extend(academic_sentences)
 
+    # 2) 旧数据/模型可能留下多条成绩句（例如两条 education 都写了 GPA）；
+    #    只保留第一条真正带成绩数值的句子，避免邮件里 GPA 重复出现。
+    deduped: list[EmailSentence] = []
+    kept_academic_value = False
+    for sentence in ordered:
+        pure_academic = bool(set(sentence.ledger_refs) & academic_ids) and set(
+            sentence.ledger_refs
+        ) <= academic_ids
+        if pure_academic and _ACADEMIC_RECORD.search(sentence.text):
+            if kept_academic_value:
+                continue
+            kept_academic_value = True
+        deduped.append(sentence)
+    ordered = deduped
+
     used_refs = {ref for sentence in ordered for ref in sentence.ledger_refs}
-    existing_text = "".join(sentence.text for sentence in ordered)
+    existing_norm = _plain_key("".join(sentence.text for sentence in ordered))
     for record in academic:
         statement = record.statement.strip()
-        if not statement or record.id in used_refs or statement.rstrip("。") in existing_text:
+        if not statement or record.id in used_refs or _plain_key(statement) in existing_norm:
+            used_refs.add(record.id)
             continue
         sentence = EmailSentence(
             text=_academic_sentence_text(statement),
@@ -138,7 +188,7 @@ def ensure_academic(draft: EmailDraft, ledger: dict[str, LedgerRecord]) -> Email
         )
         ordered.append(sentence)
         used_refs.add(record.id)
-        existing_text += sentence.text
+        existing_norm += _plain_key(sentence.text)
 
     if fit is not None:
         fit.sentences = ordered + rest
@@ -465,6 +515,40 @@ def build_draft(
         ),
         ledger,
     )
+
+
+def _signature_display_name(signature: str | None) -> str | None:
+    """从“王鹏杰　清华大学”这类署名里取姓名部分；英文全名保留完整。"""
+    if not signature:
+        return None
+    sig = signature.strip()
+    if not sig or sig.startswith("（请在发送前填写") or sig == SIGNATURE_PLACEHOLDER:
+        return None
+    if "　" in sig:
+        return sig.split("　", 1)[0].strip() or None
+    chinese = re.match(r"^([一-龥]{2,4})(?:\s+|$)", sig)
+    if chinese:
+        return chinese.group(1)
+    return sig
+
+
+def apply_signature_name(
+    draft: EmailDraft, signature: str | None, original_name: str | None
+) -> EmailDraft:
+    """署名里手动改了名字时，把正文/主题中简历里的原名统一替换成新名字。"""
+    new_name = _signature_display_name(signature)
+    if not new_name or not original_name or new_name == original_name:
+        return draft
+    pattern = re.compile(re.escape(original_name), re.I)
+
+    def replace(text: str) -> str:
+        return pattern.sub(new_name, text)
+
+    draft.subject = replace(draft.subject)
+    for paragraph in draft.paragraphs:
+        for sentence in paragraph.sentences:
+            sentence.text = replace(sentence.text)
+    return draft
 
 
 def render_plain_text(
