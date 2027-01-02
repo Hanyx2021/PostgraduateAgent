@@ -14,6 +14,7 @@ from advisor_match.schemas import (
     AdvisorMatch,
     LedgerRecord,
     MatchPoint,
+    Paper,
     SourceRef,
     StudentProfile,
 )
@@ -61,6 +62,32 @@ def test_single_covered_target_is_core() -> None:
     match = rerank_one(profile, make_advisor(["信息检索"]))
     assert match is not None
     assert match.tier == "core"
+
+
+def test_recent_paper_produces_paper_level_evidence() -> None:
+    advisor = Advisor(
+        name="李老师",
+        research_tags=["信息检索"],
+        recent_papers=[
+            Paper(
+                title="Neural Retrieval for Long Documents",
+                venue="SIGIR",
+                year=2024,
+                url="https://example.org/paper",
+            )
+        ],
+        sources=[SourceRef(doc_id="profile", locator="研究领域", quote="信息检索")],
+    )
+    profile = make_profile(
+        ["信息检索"], "Built a neural retrieval system for long documents"
+    )
+    match = rerank_one(profile, advisor)
+    assert match is not None
+    paper_points = [
+        point for point in match.match_points if point.advisor_refs[0].locator == "近期论文"
+    ]
+    assert paper_points
+    assert paper_points[0].advisor_refs[0].quote == "Neural Retrieval for Long Documents"
 
 
 def test_weak_overlap_is_needs_support() -> None:

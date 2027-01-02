@@ -189,6 +189,14 @@ def _llm_points(
         "name": advisor.name,
         "research_tags": advisor.research_tags,
         "research_summary": advisor.research_summary,
+        "recent_papers": [
+            {
+                "title": paper.title,
+                "venue": paper.venue,
+                "year": paper.year,
+            }
+            for paper in advisor.recent_papers[:8]
+        ],
         "admissions": [
             {
                 "year": admission.year,
@@ -333,6 +341,15 @@ def rerank_one(
     for admission in advisor.admissions:
         existing = sources.get(admission.source, "")
         sources[admission.source] = f"{existing}，{admission.direction}".strip("，")
+    # 把近期论文标题也作为可引用证据（规则版与模型版都能引用）。
+    paper_items: list[tuple[str, object]] = []
+    for index, paper in enumerate(advisor.recent_papers):
+        title = (paper.title or "").strip()
+        if not title:
+            continue
+        doc_id = f"paper:{index}:{paper.url or title[:40]}"
+        sources[doc_id] = title
+        paper_items.append((doc_id, paper))
     if not sources:
         return None
 
@@ -444,6 +461,36 @@ def rerank_one(
         )
         if len(rule_points) >= 3:
             break
+
+    # 近期论文证据：把“方向标签相关”细化为“与某篇具体论文相关”。
+    for doc_id, paper in paper_items:
+        if len(rule_points) >= 4:
+            break
+        if any(point.advisor_refs[0].quote == paper.title for point in rule_points):
+            continue
+        paper_text = f"{paper.title} {paper.venue or ''}"
+        if _content_overlap(paper_text, student_text) < 2:
+            continue
+        record, used_semantic = _supporting_record(paper_text, ledger)
+        if record is None:
+            continue
+        relation = "在语义上相近" if used_semantic else "主题相关"
+        venue = " ".join(part for part in (paper.venue, str(paper.year) if paper.year else "") if part)
+        venue_note = f"（{venue}）" if venue else ""
+        statement = (
+            f"你的成果「{_short(record.statement)}」与{_teacher_name(advisor.name)}"
+            f"近期论文《{_short(paper.title, 80)}》{relation}{venue_note}"
+        )
+        rule_points.append(
+            MatchPoint(
+                dimension="direction",
+                statement=statement[:300],
+                student_ledger_refs=[record.id],
+                advisor_refs=[
+                    SourceRef(doc_id=doc_id, locator="近期论文", quote=paper.title)
+                ],
+            )
+        )
 
     # ---- 选择策略 ----
     if llm is None or rerank_mode == "rule":
