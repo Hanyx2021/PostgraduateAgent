@@ -20,6 +20,8 @@ cd PostgraduateAgent
 
 需要 Python 3.11+。
 
+仓库自带 2027 招生目录公开快照 `data/public/advisors_2027.jsonl`（67 位导师，约 1MB，来源与字段见 [docs/data-card.md](docs/data-card.md)），克隆后无需重建导师库即可打开使用。
+
 ```bash
 python -m venv .venv
 .venv/Scripts/activate          # Windows；macOS/Linux 用 source .venv/bin/activate
@@ -87,10 +89,10 @@ PYTHONPATH=src streamlit run app/streamlit_app.py
 
 仓库自带一份合成演示材料 `data/raw/demo_resume_full.txt`（姓名、电话、身份证号、地址、学校均为虚构），可直接上传体验脱敏检查、台账与匹配。
 
-页面顶部有三个分区：
+页面顶部有三个主流程分区；右上角的「📚 导师库」按钮可切换到独立的导师库页面（无需上传简历即可按方向、导师或论文关键词检索 2027 招生目录导师，查看研究方向、近期论文、招生目录信息、公开邮箱和主页）：
 
 - **① 材料与台账**：每条陈述及其原文出处
-- **② 导师匹配**：三档结果、每条理由的依据、招生资格与信息截止日期；“其他召回候选”单独列出但不生成草稿；可下载匹配结果 JSON
+- **② 导师匹配**：三档结果、每条理由的导师论文/招生目录证据、建议先读的近期论文、招生资格与信息截止日期；默认前 3 位可横向对比，并可点击「生成多导师对比分析」让模型基于台账与导师公开信息给出优先联系顺序、各自优势/差距与下一步建议（无模型时退回规则版）；“其他召回候选”单独列出但不生成草稿；可下载匹配结果 JSON
 - **③ 邮件草稿**：
   1. 选择导师（多导师草稿分别保存，切换不丢）
   2. 在“你自己的想法”里可以写自己的主张（可选）；系统只基于你的材料和台账修改表达
@@ -103,7 +105,10 @@ PYTHONPATH=src streamlit run app/streamlit_app.py
 
 ## 数据准备
 
-导师主表与抓取结果都在本地，**不进仓库**：
+随仓库提供公开快照 `data/public/advisors_2027.jsonl`（2027 招生目录、67 位导师、533 篇近期论文），默认查找顺序为：
+`AM_ADVISORS_PATH` → `data/processed/advisors.jsonl` → `data/public/advisors_2027.jsonl` → 两位虚构导师演示。
+
+本地重建的导师主表与抓取结果在 `data/` 下，**不进仓库**：
 
 ```
 data/processed/advisors.jsonl     导师主表

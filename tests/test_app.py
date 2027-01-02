@@ -111,9 +111,52 @@ def set_student_points(app: AppTest) -> None:
 def test_app_renders_without_exception(advisors_file: Path) -> None:
     app = AppTest.from_file(str(APP), default_timeout=30).run()
     assert not app.exception
-    assert app.radio(key="section").options == ["① 材料与台账", "② 导师匹配", "③ 邮件草稿"]
+    assert app.radio(key="section").options == [
+        "① 材料与台账",
+        "② 导师匹配",
+        "③ 邮件草稿",
+    ]
     # 首屏不加载导师索引，提示与页面同时出现
     assert any("开始匹配" in info.value for info in app.info)
+    # 顶部展示导师库数据状态，右上有独立入口
+    assert any("导师库：" in caption.value and "2027 招生目录" in caption.value for caption in app.caption)
+    assert any(button.key == "open_library" for button in app.button)
+
+
+def test_advisor_library_is_a_separate_page(advisors_file: Path) -> None:
+    app = AppTest.from_file(str(APP), default_timeout=30).run()
+    app.button(key="open_library").click().run()
+    assert not app.exception
+    assert any("筛选结果：4 位导师" in caption.value for caption in app.caption)
+    assert any("李老师" in item.label for item in app.expander)
+    # 独立页面不显示主流程的三段导航
+    assert not any(radio.key == "section" for radio in app.radio)
+
+    app.text_input(key="library_query").set_value("数据库").run()
+    assert any("筛选结果：1 位导师" in caption.value for caption in app.caption)
+    assert any("王老师" in item.label for item in app.expander)
+    app.button(key="close_library").click().run()
+    assert any(radio.key == "section" for radio in app.radio)
+
+
+def test_library_returns_to_previous_section(advisors_file: Path) -> None:
+    app = AppTest.from_file(str(APP), default_timeout=30).run()
+    app.radio(key="section").set_value("③ 邮件草稿").run()
+    app.button(key="open_library").click().run()
+    assert not any(radio.key == "section" for radio in app.radio)
+    app.button(key="close_library").click().run()
+    assert app.radio(key="section").value == "③ 邮件草稿"
+
+
+def test_library_filter_uses_canonical_directions(advisors_file: Path) -> None:
+    app = AppTest.from_file(str(APP), default_timeout=30).run()
+    app.button(key="open_library").click().run()
+    options = next(
+        item.options for item in app.multiselect if item.key == "library_tags"
+    )
+    assert "数据库" in options
+    assert "数据库管理系统" not in options
+    assert "信息系统" not in options
 
 
 def test_matching_shows_tiers_and_provenance(advisors_file: Path) -> None:
@@ -127,6 +170,32 @@ def test_matching_shows_tiers_and_provenance(advisors_file: Path) -> None:
     # 招生状态只写资格，不写名额
     assert any("名额未公布" in caption for caption in captions)
     assert any("信息截止" in caption for caption in captions)
+
+
+def test_multi_advisor_comparison_analysis_falls_back_without_llm(
+    advisors_file: Path,
+) -> None:
+    app = run_matching_flow(
+        AppTest.from_file(str(APP), default_timeout=30).run(),
+        target="信息检索,数据库",
+        statement="完成信息检索与数据库方向的课程项目",
+    )
+    goto(app, "② 导师匹配")
+    assert any(button.key == "generate_comparison" for button in app.button)
+    app.button(key="generate_comparison").click().run()
+    assert not app.exception
+    markdown = [item.value for item in app.markdown]
+    assert any("对比分析结论" in text for text in markdown)
+    assert any("优先联系顺序与理由" in text or "李老师" in text for text in markdown)
+    # 改变对比对象后，旧的对比结果必须失效，新结果只包含当前选中的导师
+    options = app.multiselect(key="compare_advisors").options
+    chosen = options[:1]
+    app.multiselect(key="compare_advisors").set_value(chosen).run()
+    app.button(key="generate_comparison").click().run()
+    assert not app.exception
+    saved = app.session_state["comparison_analysis"]
+    assert saved["names"] == chosen
+    assert [item.name for item in saved["result"].advisors] == chosen
 
 
 def test_generating_draft_shows_evidence_and_confirmation(advisors_file: Path) -> None:
@@ -441,6 +510,21 @@ def test_uploaded_pdf_fills_statements(advisors_file: Path, tmp_path: Path) -> N
     assert not app.exception
     assert "Information retrieval course project" in app.text_area(key="statements").value
     assert any("按行解析" in caption.value for caption in app.caption)
+
+
+def test_library_switch_preserves_uploaded_file(advisors_file: Path, tmp_path: Path) -> None:
+    content = make_pdf(tmp_path / "resume.pdf", ["Information retrieval course project"])
+    app = upload(AppTest.from_file(str(APP), default_timeout=30).run(), "resume.pdf", content)
+    statements_before = app.text_area(key="statements").value
+
+    app.button(key="open_library").click().run()
+    assert not app.exception
+    assert app.file_uploader(key="materials_upload").value is not None
+
+    app.button(key="close_library").click().run()
+    assert not app.exception
+    assert app.file_uploader(key="materials_upload").value is not None
+    assert app.text_area(key="statements").value == statements_before
 
 
 def test_new_upload_replaces_ledger_and_invalidates_match(

@@ -47,8 +47,10 @@ from advisor_match.product.materials import (
     statements_from_text,
     upload_token,
 )
+from advisor_match.ranking.compare import compare_advisors
 from advisor_match.retrieval.index import AdvisorIndex
 from advisor_match.retrieval.vector import load_embedding
+from advisor_match.tag_groups import canonical_directions, direction_options
 from advisor_match.schemas import (
     Advisor,
     AdvisorContact,
@@ -79,12 +81,27 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-DEFAULT_DATA = os.getenv("AM_ADVISORS_PATH", "data/processed/advisors.jsonl")
+PROCESSED_DATA = "data/processed/advisors.jsonl"
+PUBLIC_DATA = "data/public/advisors_2027.jsonl"
+
+
+def resolve_data_path() -> tuple[str, str]:
+    """默认数据顺序：环境变量 → 本地重建数据 → 随仓库公开快照。"""
+    env_path = os.getenv("AM_ADVISORS_PATH")
+    if env_path:
+        return env_path, "本地数据"
+    if Path(PROCESSED_DATA).exists():
+        return PROCESSED_DATA, "本地数据"
+    if Path(PUBLIC_DATA).exists():
+        return PUBLIC_DATA, "公开数据"
+    return PUBLIC_DATA, "演示数据"
 
 # 台账解析与草稿生成都是同步阻塞的：先用一次 rerun 渲染“禁用”状态，再执行调用。
 BUSY = bool(
     st.session_state.get("pending_generation")
     or st.session_state.get("pending_extract")
+    or st.session_state.get("pending_matching")
+    or st.session_state.get("pending_comparison")
 )
 
 # 解析结果在控件创建之前写入，避免“widget 实例化后不能再改 session_state”。
@@ -140,6 +157,35 @@ def render_advisor_meta(advisor) -> None:
         st.markdown(f"[系内详情页]({advisor.profile_url})")
 
 
+def render_advisor_papers(advisor: Advisor, *, limit: int = 3) -> None:
+    """展示导师近期论文，作为“为什么适合”的具体证据与阅读清单。"""
+    if not advisor.recent_papers:
+        st.caption("暂未收录近期论文，可查看导师主页了解。")
+        return
+    st.markdown("**近期论文（建议先读）**")
+    for paper in advisor.recent_papers[:limit]:
+        meta = " · ".join(
+            part
+            for part in (
+                paper.venue,
+                str(paper.year) if paper.year else "",
+            )
+            if part
+        )
+        label = f"{paper.title}（{meta}）" if meta else paper.title
+        if paper.url:
+            st.markdown(f"- [{label}]({paper.url})")
+        else:
+            st.markdown(f"- {label}")
+    if len(advisor.recent_papers) > limit:
+        st.caption(f"另有 {len(advisor.recent_papers) - limit} 篇，详见详情页或导师主页。")
+
+
+@st.cache_data(show_spinner=False)
+def load_catalog(path: str, mtime: float) -> list[Advisor]:
+    return load_advisors(Path(path))
+
+
 def demo_advisors() -> list[Advisor]:
     """没有导师数据时的演示对象，全部虚构。"""
     return [
@@ -181,11 +227,11 @@ def read_mtime(path: str) -> float:
 def ensure_index() -> tuple[AdvisorIndex, bool, str]:
     """首次匹配时才加载索引，页面本身不必等向量模型。"""
     if "advisor_index" not in st.session_state:
-        if Path(DEFAULT_DATA).exists():
+        data_path, source = resolve_data_path()
+        if Path(data_path).exists():
             loaded_index, loaded_vector = load_index(
-                DEFAULT_DATA, read_mtime(DEFAULT_DATA), USE_VECTOR
+                data_path, read_mtime(data_path), USE_VECTOR
             )
-            source = "真实数据"
         else:
             embedding = load_embedding() if USE_VECTOR else None
             loaded_index = AdvisorIndex.build(demo_advisors(), embedding=embedding)
@@ -224,8 +270,102 @@ def build_profile(
     return profile, ledger
 
 
-st.title("推研导师匹配与自荐邮件 Agent")
-st.caption("依据公开可核验的信息匹配，依据你本人的材料写邮件；判断由你核对。")
+def render_advisor_library() -> None:
+    """独立导师库页面：无需上传简历即可检索全部导师。"""
+    catalog_path, catalog_label = resolve_data_path()
+    if Path(catalog_path).exists():
+        catalog = load_catalog(catalog_path, read_mtime(catalog_path))
+    else:
+        catalog = demo_advisors()
+        catalog_label = "演示数据"
+    st.subheader("导师库浏览")
+    st.caption(
+        f"数据来源：{catalog_label} · 共 {len(catalog)} 位导师；"
+        "无需上传简历即可按方向、论文关键词检索导师。"
+    )
+    query = st.text_input(
+        "搜索导师 / 方向 / 论文关键词",
+        placeholder="例如：信息检索、强化学习、数据库、多模态",
+        key="library_query",
+    )
+    all_tags = direction_options(catalog)
+    selected_tags = st.multiselect("按研究方向筛选", all_tags, key="library_tags")
+
+    def _matches(advisor: Advisor) -> bool:
+        advisor_directions = set(canonical_directions(advisor.research_tags))
+        if selected_tags and not set(selected_tags) & advisor_directions:
+            return False
+        keyword = query.strip().lower()
+        if not keyword:
+            return True
+        haystack = " ".join(
+            [
+                advisor.name,
+                advisor.title or "",
+                advisor.unit or "",
+                advisor.research_summary or "",
+                *advisor.research_tags,
+                *advisor_directions,
+                *(paper.title for paper in advisor.recent_papers),
+                *(admission.direction for admission in advisor.admissions),
+            ]
+        ).lower()
+        return keyword in haystack
+
+    filtered = [advisor for advisor in catalog if _matches(advisor)]
+    st.caption(f"筛选结果：{len(filtered)} 位导师")
+    if not filtered:
+        st.info("没有匹配的导师，可以换一个关键词或清空筛选条件。")
+    for advisor in filtered:
+        header = " · ".join(
+            part for part in (advisor.name, advisor.title or "", advisor.unit or "") if part
+        )
+        with st.expander(header):
+            render_advisor_meta(advisor)
+            directions = canonical_directions(advisor.research_tags)
+            if directions:
+                st.markdown("**研究方向**：" + "、".join(directions))
+            if advisor.research_summary:
+                st.write(advisor.research_summary[:400])
+            if advisor.homepage:
+                st.markdown(f"[导师主页]({advisor.homepage})")
+            render_advisor_papers(advisor, limit=5)
+
+
+DATA_PATH, DATA_LABEL = resolve_data_path()
+_header_left, _header_right = st.columns([6, 1])
+with _header_left:
+    st.title("推研导师匹配与自荐邮件 Agent")
+    st.caption("依据公开可核验的信息匹配，依据你本人的材料写邮件；判断由你核对。")
+    if Path(DATA_PATH).exists():
+        _catalog = load_catalog(DATA_PATH, read_mtime(DATA_PATH))
+        _years = sorted({entry.year for advisor in _catalog for entry in advisor.admissions})
+        _latest = max((advisor.fetched_at for advisor in _catalog if advisor.fetched_at), default=None)
+        _year_text = f"{max(_years)} 招生目录" if _years else "导师公开信息"
+        _date_text = f" · 信息截止 {_latest.isoformat()}" if _latest else ""
+        st.caption(f"导师库：{DATA_LABEL} · {_year_text} · {len(_catalog)} 位导师{_date_text}")
+    else:
+        st.caption("导师库：演示数据（2 位虚构导师）")
+with _header_right:
+    if st.session_state.get("show_library"):
+        if st.button("← 返回主流程", key="close_library", use_container_width=True):
+            st.session_state["show_library"] = False
+            st.session_state["section"] = st.session_state.get(
+                "return_section", "① 材料与台账"
+            )
+            st.rerun()
+    else:
+        if st.button(
+            "📚 导师库",
+            key="open_library",
+            use_container_width=True,
+            disabled=BUSY,
+        ):
+            st.session_state["return_section"] = st.session_state.get(
+                "section", "① 材料与台账"
+            )
+            st.session_state["show_library"] = True
+            st.rerun()
 
 # 解析台账时在主区域常驻状态条；解析完成或重跑后自动消失。
 upload_status = st.empty()
@@ -361,7 +501,6 @@ def process_upload(
     finally:
         st.session_state.pop("pending_extract", None)
 
-
 with st.sidebar:
     st.subheader("你的材料")
     st.info(
@@ -460,11 +599,21 @@ with st.sidebar:
         help="上传文件会自动填入；也可以直接手写。",
     )
 
-    start = st.button("开始匹配", type="primary", key="run_matching")
+    start = st.button(
+        "开始匹配",
+        type="primary",
+        key="run_matching",
+        disabled=BUSY or bool(st.session_state.get("show_library")),
+    )
 
     st.divider()
     st.caption(f"召回上限 {settings.retrieval.recall_k}，主榜 {settings.retrieval.keep_k}")
     st.caption("本应用不具备发信权限。")
+
+# 导师库作为独立页面展示；此时侧栏仍保持挂载，避免文件上传状态被重置。
+if st.session_state.get("show_library"):
+    render_advisor_library()
+    st.stop()
 
 statements = [line.strip() for line in statement_text.splitlines() if line.strip()]
 targets = [item.strip() for item in target_text.split(",") if item.strip()]
@@ -486,6 +635,7 @@ if pending is not None:
         pending["name"], pending["raw"], pending["token"], pending["file_key"]
     )
     st.rerun()
+
 
 if start:
     if not st.session_state.get("privacy_ack"):
@@ -514,7 +664,12 @@ if start:
             )
             st.error(f"以下陈述超过 {MAX_CHARS} 字，请拆分或精简后重试：{detail}。")
             st.stop()
+        # 先 rerun 一次渲染禁用态（导师库按钮、导航、开始匹配均置灰），再执行匹配。
+        st.session_state["pending_matching"] = True
+        st.rerun()
 
+if st.session_state.get("pending_matching"):
+    try:
         stored = st.session_state.get("uploaded_records")
         snapshot = st.session_state.get("uploaded_snapshot")
         if stored and snapshot and statements == snapshot:
@@ -567,10 +722,20 @@ if start:
             }
         )
         st.session_state["drafts"] = {}
-        for stale in ("draft", "contact", "revision", "edited_total", "confirmation"):
+        for stale in (
+            "draft",
+            "contact",
+            "revision",
+            "edited_total",
+            "confirmation",
+            "comparison_analysis",
+            "pending_comparison",
+        ):
             st.session_state.pop(stale, None)
-        # 重跑一次：重新渲染已启用的分区导航，并显示上一步准备的完成提示。
-        st.rerun()
+    finally:
+        st.session_state.pop("pending_matching", None)
+    # 重跑一次：重新渲染已启用的分区导航，并显示上一步准备的完成提示。
+    st.rerun()
 
 result = st.session_state.get("result")
 ledger = st.session_state.get("ledger") or {}
@@ -628,11 +793,17 @@ if section == "② 导师匹配":
                 with st.expander(f"{match.advisor.name} · {len(match.match_points)} 条依据{flag}"):
                     advisor = match.advisor
                     render_advisor_meta(advisor)
+                    if advisor.research_tags:
+                        st.markdown("**研究方向**：" + "、".join(advisor.research_tags))
                     for point in match.match_points:
                         st.write(f"· {point.statement}")
-                        st.caption("依据：" + "、".join(point.student_ledger_refs))
+                        st.caption("我的依据：" + "、".join(point.student_ledger_refs))
+                        if point.advisor_refs:
+                            ref = point.advisor_refs[0]
+                            st.caption(f"导师依据：{ref.quote}（{ref.locator}）")
                     for gap in match.gaps:
                         st.write(f"· 需要补充：{gap.statement}")
+                    render_advisor_papers(advisor, limit=3)
 
         if result.recall_only:
             st.markdown("### 其他召回候选（未进入三档）")
@@ -652,6 +823,147 @@ if section == "② 导师匹配":
             with st.expander(f"未列入（{len(result.excluded)} 位）"):
                 for name, reason in result.excluded.items():
                     st.caption(f"{name}：{reason}")
+
+        # ---- 多导师对比（默认取前 3 位，不需要额外输入） ----
+        selected_matches = [
+            *result.core,
+            *result.adjacent,
+            *result.needs_support,
+        ]
+        if len(selected_matches) >= 2:
+            st.markdown("### 多导师对比")
+            match_by_name = {match.advisor.name: match for match in selected_matches}
+            options = [match.advisor.name for match in selected_matches]
+
+            def _clear_comparison() -> None:
+                st.session_state.pop("comparison_analysis", None)
+
+            compare_names = st.multiselect(
+                "选择对比导师",
+                options,
+                default=options[:3],
+                key="compare_advisors",
+                disabled=BUSY,
+                on_change=_clear_comparison,
+            )
+
+            def cell(text: str) -> str:
+                return " ".join(str(text).split()).replace("|", "/")
+
+            if compare_names:
+                rows = [
+                    "| 导师 | 档位 | 匹配依据 | 需要补充 | 导师论文/方向证据 | 招生与联系 |",
+                    "| --- | --- | --- | --- | --- | --- |",
+                ]
+                tier_names = {
+                    "core": "核心契合",
+                    "adjacent": "相邻方向",
+                    "needs_support": "需要补充",
+                }
+                for name in compare_names:
+                    m = match_by_name.get(name)
+                    if m is None:
+                        continue
+                    advisor = m.advisor
+                    reason = "；".join(point.statement for point in m.match_points[:2]) or "—"
+                    gaps = "；".join(gap.statement for gap in m.gaps[:2]) or "—"
+                    evidence = "；".join(
+                        f"{point.advisor_refs[0].quote}"
+                        for point in m.match_points[:3]
+                        if point.advisor_refs
+                    ) or "—"
+                    admissions = "、".join(
+                        dict.fromkeys(a.direction for a in advisor.admissions)
+                    )[:60] or "未收录"
+                    contact = advisor.email or "邮箱未收录"
+                    if advisor.profile_url:
+                        contact += f" / [详情页]({advisor.profile_url})"
+                    rows.append(
+                        "| "
+                        + " | ".join(
+                            [
+                                advisor.name,
+                                tier_names.get(m.tier, m.tier),
+                                cell(reason),
+                                cell(gaps),
+                                cell(evidence),
+                                cell(f"{admissions}；{contact}"),
+                            ]
+                        )
+                        + " |"
+                    )
+                st.markdown("\n".join(rows))
+
+                if st.button(
+                    "🤖 生成多导师对比分析",
+                    key="generate_comparison",
+                    disabled=BUSY,
+                ):
+                    # 先 rerun 渲染禁用态（导师库按钮、导航、对比按钮全部置灰），再调用模型。
+                    st.session_state["pending_comparison"] = {"names": list(compare_names)}
+                    st.rerun()
+
+                pending_compare = st.session_state.get("pending_comparison")
+                if pending_compare:
+                    try:
+                        pending_names = pending_compare.get("names", [])
+                        chosen = [
+                            match_by_name[name]
+                            for name in pending_names
+                            if name in match_by_name
+                        ]
+                        with st.spinner(
+                            "模型正在对比分析…" if USE_LLM else "正在整理对比分析…"
+                        ):
+                            analysis = compare_advisors(
+                                chosen,
+                                profile=st.session_state.get("profile"),
+                                ledger=st.session_state.get("ledger") or {},
+                                llm=get_client() if USE_LLM else None,
+                                vault=session_vault(),
+                            )
+                        st.session_state["comparison_analysis"] = {
+                            "names": list(pending_names),
+                            "result": analysis,
+                        }
+                    finally:
+                        st.session_state.pop("pending_comparison", None)
+                    st.rerun()
+
+                saved_analysis = st.session_state.get("comparison_analysis")
+                if saved_analysis and saved_analysis.get("names") == list(compare_names):
+                    analysis = saved_analysis["result"]
+                    st.markdown("#### 对比分析结论")
+                    st.caption(
+                        "本次分析对象：" + "、".join(saved_analysis.get("names", []))
+                    )
+                    if analysis.used_llm:
+                        st.caption("由模型基于上方台账、匹配依据与导师公开信息生成，请结合原文核对。")
+                    else:
+                        st.caption("未启用模型或模型不可用时的规则版对比。")
+                    if analysis.overview:
+                        st.info(analysis.overview)
+                    for item in analysis.advisors:
+                        with st.expander(item.name, expanded=True):
+                            if item.fit_summary:
+                                st.write(item.fit_summary)
+                            if item.strengths:
+                                st.markdown("**优势与依据**")
+                                for text in item.strengths:
+                                    st.markdown(f"- {text}")
+                            if item.gaps:
+                                st.markdown("**需要补强**")
+                                for text in item.gaps:
+                                    st.markdown(f"- {text}")
+                            if item.best_for:
+                                st.caption(f"更适合：{item.best_for}")
+                    if analysis.recommendation:
+                        st.markdown("**优先联系顺序与理由**")
+                        st.write(analysis.recommendation)
+                    if analysis.next_steps:
+                        st.markdown("**下一步建议**")
+                        for text in analysis.next_steps:
+                            st.markdown(f"- {text}")
 
         st.download_button(
             "下载匹配结果（JSON）",
