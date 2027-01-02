@@ -38,6 +38,56 @@ MIN_INTERVAL_SECONDS = 1.0
 BLOCK_MARKERS = ("not a bot", "please verify you are human", "访问过于频繁", "安全验证")
 
 _TAG_SPLIT = re.compile(r"[，,、；;/]|以及")
+
+#: 网页「研究领域」原文里常见括号解释、举例、时间范围，按原样截断会切出
+#: 不完整的标签；这里对已知碎片做归一，并用通用规则兜底。
+_TAG_REPLACEMENTS: dict[str, str | None] = {
+    "人工智能（深度神经网络": "人工智能",
+    "深度强化学习）": "深度强化学习",
+    "低时延网络及应用（如 VR": "低时延网络及应用",
+    "AR": None,
+    "视频直播和游戏等）": None,
+    "先进机器人等": "先进机器人",
+    "如语言理解": "语言理解",
+    "强化学习等": "强化学习",
+    "包括深度学习": "深度学习",
+    "具体应用包括自动问答": "自动问答",
+    "情感分析等。": "情感分析",
+    "智能运维（AIOps）": "智能运维",
+    "时间序列智能（Time Series Intelligence）": "时间序列智能",
+    "电子设计自动化(EDA)算法与软件": "电子设计自动化",
+    "社会计算与计算社会科学.": "社会计算与计算社会科学",
+    "曾从事的研究领域：虚拟现实（1998－2001）": "虚拟现实",
+    "无线传感器网络（2001－2009）": "无线传感器网络",
+    "计算生物学（2002－2010）.": "计算生物学",
+}
+_TAG_PAREN = re.compile(r"[（(][^）)]*[）)]")
+_TAG_PREFIX = re.compile(r"^(?:包括|具体应用包括|如|曾从事的研究领域[:：]?)\s*")
+_TAG_TAIL = re.compile(r"(?:等)+[。.]?$")
+
+
+def clean_research_tag(tag: str) -> str | None:
+    """清理研究方向标签中的标点、括号解释和“如/等”等碎片。"""
+    text = tag.strip()
+    if text in _TAG_REPLACEMENTS:
+        return _TAG_REPLACEMENTS[text]
+    text = _TAG_PAREN.sub("", text)
+    text = _TAG_PREFIX.sub("", text)
+    text = re.sub(r"[（(][^）)]*$", "", text)  # 截断未闭合左括号
+    text = text.replace("）", "").replace(")", "")
+    text = _TAG_TAIL.sub("", text)
+    text = re.sub(r"\d{4}\s*[－\-–]\s*\d{4}", "", text)  # 去掉时间范围
+    text = text.strip(" ：:，,、;；。.（）()")
+    return text or None
+
+
+def normalize_research_tags(tags: list[str]) -> list[str]:
+    result: list[str] = []
+    for tag in tags:
+        cleaned = clean_research_tag(tag)
+        if cleaned and cleaned not in result:
+            result.append(cleaned)
+    return result
 _last_request_at = 0.0
 
 
@@ -152,7 +202,7 @@ def parse_profile(html: str) -> ProfileInfo:
             # 研究方向是一个短语；长句说明标题漏识别，宁可丢弃也不当标签。
             if tag and len(tag) <= 40 and not tag.endswith((":", "：")):
                 areas.append(tag)
-    areas = areas[:15]
+    areas = normalize_research_tags(areas)[:15]
 
     homepage = None
     for paragraph in content.find_all("p"):
@@ -257,7 +307,9 @@ def load_advisors(path: Path) -> list[Advisor]:
         for line in handle:
             line = line.strip()
             if line:
-                advisors.append(Advisor.model_validate_json(line))
+                advisor = Advisor.model_validate_json(line)
+                advisor.research_tags = normalize_research_tags(advisor.research_tags)
+                advisors.append(advisor)
     return advisors
 
 

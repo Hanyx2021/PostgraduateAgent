@@ -206,6 +206,15 @@ def build_advisors(
     return advisors, report
 
 
+def keep_advisors_with_contact(advisors: list[Advisor]) -> list[Advisor]:
+    """过滤没有任何公开联系方式的无效条目（无邮箱、无详情页、无主页）。"""
+    return [
+        advisor
+        for advisor in advisors
+        if advisor.email or advisor.profile_url or advisor.homepage
+    ]
+
+
 def write_report(report: BuildReport, path: Path, *, year: int) -> None:
     payload = asdict(report)
     payload["coverage"] = report.coverage()
@@ -257,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
                 advisor.recent_papers = old.recent_papers
         report.with_papers = sum(1 for advisor in advisors if advisor.recent_papers)
 
+    advisors = keep_advisors_with_contact(advisors)
+    report.total = len(advisors)
     save_advisors(advisors, args.out)
     if args.report:
         write_report(report, args.report, year=args.year)

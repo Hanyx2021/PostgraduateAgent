@@ -104,6 +104,35 @@ def test_blocked_page_raises() -> None:
     assert not _looks_blocked("<html><title>教师名录</title></html>")
 
 
+def test_clean_research_tags_removes_malformed_entries() -> None:
+    from advisor_match.ingest.advisors import normalize_research_tags
+
+    tags = normalize_research_tags(
+        [
+            "人工智能（深度神经网络",
+            "深度强化学习）",
+            "低时延网络及应用（如 VR",
+            "AR",
+            "视频直播和游戏等）",
+            "包括深度学习",
+            "如语言理解",
+            "情感分析等。",
+            "智能运维（AIOps）",
+            "社会计算与计算社会科学.",
+        ]
+    )
+    assert tags == [
+        "人工智能",
+        "深度强化学习",
+        "低时延网络及应用",
+        "深度学习",
+        "语言理解",
+        "情感分析",
+        "智能运维",
+        "社会计算与计算社会科学",
+    ]
+
+
 def test_fetch_raises_blocked_before_writing_cache(tmp_path, monkeypatch) -> None:
     """反爬页必须报错，且不落盘、不重试。"""
     import advisor_match.ingest.advisors as module

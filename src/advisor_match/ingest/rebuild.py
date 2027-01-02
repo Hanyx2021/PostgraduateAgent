@@ -25,6 +25,7 @@ from advisor_match.ingest.advisors import (
 from advisor_match.ingest.build import (
     BuildReport,
     build_advisors,
+    keep_advisors_with_contact,
     load_overrides,
     write_report,
 )
@@ -155,6 +156,9 @@ def rebuild(options: RebuildOptions) -> dict:
             "none": len(openalex_report.none),
         }
 
+    before_filter = len(advisors)
+    advisors = keep_advisors_with_contact(advisors)
+    summary["dropped_no_contact"] = before_filter - len(advisors)
     save_advisors(advisors, data_dir / "advisors.jsonl")
     (data_dir / "rebuild_report.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8"
